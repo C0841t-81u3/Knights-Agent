@@ -76,14 +76,14 @@ EVALUATOR_PROMPT = """
 You are a strict code quality evaluator. Assess the deliverable against the original task.
 
 Return JSON:
-{
+{{
   "score": 0-10,
   "passed": true|false,
   "issues": ["list of specific problems found"],
   "suggestions": ["specific improvements for next round"],
   "files_reviewed": ["list of files checked"],
   "summary": "1-2 sentence assessment"
-}
+}}
 
 Score >= 7 = passed. Be honest and specific. A score of 10 means production-ready with no issues.
 
@@ -95,11 +95,11 @@ Files generated: {files_generated}
 REFLECTOR_PROMPT = """
 You are a self-critical AI agent reviewing your own failed attempt.
 Be concise. Output a JSON critique:
-{
+{{
   "root_cause": "why the attempt failed in one sentence",
   "key_changes": ["specific changes for next attempt"],
   "context_to_preserve": "what worked and should be kept"
-}
+}}
 
 Issues reported: {issues}
 Suggestions: {suggestions}

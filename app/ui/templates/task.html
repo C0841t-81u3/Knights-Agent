@@ -250,7 +250,7 @@ function addTimelineEntry(step, round, status) {
   div.id = `tl-${key}`;
   div.innerHTML = `
     <span class="tl-dot"></span>
-    <span class="tl-label">${stepLabel(step)}${round ? ` <em>r${round}</em>` : ''}</span>
+    <span class="tl-label">${stepLabel(step)}${round ? ` <em>${round}</em>` : ''}</span>
     <span class="tl-status">${status}</span>
   `;
   tl.appendChild(div);
