@@ -1,0 +1,350 @@
+{% extends "base.html" %}
+{% block title %}Mission {{ task_id }} — Knights-Agent{% endblock %}
+
+{% block content %}
+<div class="task-page">
+
+  <!-- Top bar -->
+  <div class="task-topbar">
+    <a href="/" class="back-link">← Missions</a>
+    <div class="task-id-pill">{{ task_id }}</div>
+    <div class="task-status-row">
+      <span id="status-pill" class="status-pill status-running">running</span>
+      <span id="score-display" class="score-display hidden"></span>
+      <a id="download-btn" href="/tasks/{{ task_id }}/download" class="btn-secondary hidden">
+        Download workspace
+      </a>
+    </div>
+  </div>
+
+  <!-- Task prompt banner -->
+  <div class="task-prompt-banner">
+    <span class="prompt-label">Task</span>
+    <span id="task-prompt-text" class="prompt-text">Loading...</span>
+  </div>
+
+  <!-- 3-panel layout -->
+  <div class="three-panel">
+
+    <!-- Left: weapon timeline -->
+    <aside class="panel panel-timeline">
+      <div class="panel-header">Weapons &amp; steps</div>
+      <div id="weapon-plan-box" class="weapon-plan-box hidden">
+        <div class="wp-label">Selected weapons</div>
+        <div id="weapon-tags" class="weapon-tags"></div>
+        <div class="wp-label wp-reasoning-label">Reasoning</div>
+        <div id="wp-reasoning" class="wp-reasoning"></div>
+      </div>
+      <div id="timeline" class="timeline"></div>
+    </aside>
+
+    <!-- Centre: live output stream -->
+    <section class="panel panel-output">
+      <div class="panel-header">
+        Live output
+        <span id="token-counter" class="token-counter"></span>
+      </div>
+      <div id="output-stream" class="output-stream">
+        <div class="output-waiting">Waiting for agent to start...</div>
+      </div>
+    </section>
+
+    <!-- Right: artifact browser -->
+    <aside class="panel panel-artifacts">
+      <div class="panel-header">Artifacts</div>
+      <div id="artifact-list" class="artifact-list">
+        <div class="artifact-empty">No files yet</div>
+      </div>
+      <div id="artifact-preview" class="artifact-preview hidden">
+        <div class="preview-header">
+          <span id="preview-filename" class="preview-filename"></span>
+          <button class="preview-close" onclick="closePreview()">✕</button>
+        </div>
+        <pre id="preview-content" class="preview-content"></pre>
+      </div>
+    </aside>
+
+  </div><!-- /three-panel -->
+</div>
+
+<!-- SSE connection (invisible) -->
+<div id="sse-anchor"
+     hx-ext="sse"
+     sse-connect="/tasks/{{ task_id }}/stream"
+     sse-close="stream_end">
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const TASK_ID = "{{ task_id }}";
+let firstOutput = true;
+let artifactFiles = new Set();
+let activePreview = null;
+
+// ── Load task details ────────────────────────────────────────────────────────
+async function loadTask() {
+  try {
+    const res = await fetch(`/tasks/${TASK_ID}`);
+    const t = await res.json();
+    document.getElementById('task-prompt-text').textContent = t.prompt;
+    if (t.status === 'done' || t.status === 'failed') {
+      finalizeTask(t);
+    }
+    if (t.files && t.files.length) {
+      t.files.forEach(f => addArtifact(f));
+    }
+  } catch(e) {}
+}
+loadTask();
+
+// ── SSE event handling ───────────────────────────────────────────────────────
+const evtSource = new EventSource(`/tasks/${TASK_ID}/stream`);
+
+evtSource.onmessage = (e) => {
+  try {
+    const event = JSON.parse(e.data);
+    handleEvent(event);
+  } catch(err) {}
+};
+
+evtSource.onerror = () => {
+  evtSource.close();
+  loadTask();
+};
+
+function handleEvent(ev) {
+  const t = ev.type;
+
+  if (t === 'heartbeat') return;
+
+  if (t === 'weapon_plan') {
+    renderWeaponPlan(ev.data);
+    return;
+  }
+
+  if (t === 'step_start') {
+    addTimelineEntry(ev.step, ev.round, 'running');
+    appendOutput(`\n<div class="out-step-header">▶ ${stepLabel(ev.step)}${ev.round ? ` · round ${ev.round}` : ''}</div>`);
+    return;
+  }
+
+  if (t === 'step_done') {
+    updateTimelineEntry(ev.step, ev.round, 'done');
+    if (ev.step === 'evaluate' && ev.data) {
+      renderEvalResult(ev.data);
+    }
+    if (ev.step === 'reflect' && ev.data) {
+      appendOutput(`<div class="out-reflect">${escHtml(JSON.stringify(ev.data, null, 2))}</div>`);
+    }
+    return;
+  }
+
+  if (t === 'weapon_result') {
+    appendOutput(`<div class="out-weapon-result"><span class="wpr-badge">${ev.weapon}</span> ${escHtml(String(ev.data).slice(0, 400))}</div>`);
+    return;
+  }
+
+  if (t === 'file_written') {
+    addArtifact(ev.path);
+    appendOutput(`<div class="out-file-written">📄 ${escHtml(ev.path)}</div>`);
+    return;
+  }
+
+  if (t === 'round_start') {
+    appendOutput(`<div class="out-round-marker">── Round ${ev.round} of ${ev.max_rounds} ──</div>`);
+    return;
+  }
+
+  if (t === 'loop_done') {
+    updateStatus(ev.passed ? 'done' : 'failed');
+    if (ev.score != null) {
+      document.getElementById('score-display').textContent = `Score: ${Number(ev.score).toFixed(1)}/10`;
+      document.getElementById('score-display').classList.remove('hidden');
+    }
+    appendOutput(`<div class="out-loop-done ${ev.passed ? 'pass' : 'fail'}">
+      ${ev.passed ? '✓ Task completed' : '✗ Max rounds reached'} — score ${ev.score ?? '?'}/10 · ${ev.rounds} round(s) · ${ev.tokens ?? 0} tokens
+    </div>`);
+    document.getElementById('download-btn').classList.remove('hidden');
+    return;
+  }
+
+  if (t === 'orchestration_done') {
+    document.getElementById('download-btn').classList.remove('hidden');
+    return;
+  }
+
+  if (t === 'error') {
+    updateStatus('failed');
+    appendOutput(`<div class="out-error">Error: ${escHtml(ev.message || 'Unknown error')}</div>`);
+    return;
+  }
+
+  if (t === 'stream_end') {
+    evtSource.close();
+    loadTask();
+    return;
+  }
+
+  // Generic fallback — show raw event
+  if (!['orchestration_start'].includes(t)) {
+    appendOutput(`<div class="out-raw">${escHtml(JSON.stringify(ev))}</div>`);
+  }
+}
+
+// ── UI helpers ───────────────────────────────────────────────────────────────
+
+function appendOutput(html) {
+  const el = document.getElementById('output-stream');
+  if (firstOutput) { el.innerHTML = ''; firstOutput = false; }
+  el.insertAdjacentHTML('beforeend', html);
+  el.scrollTop = el.scrollHeight;
+}
+
+function updateStatus(status) {
+  const pill = document.getElementById('status-pill');
+  pill.textContent = status;
+  pill.className = `status-pill status-${status}`;
+}
+
+function finalizeTask(t) {
+  updateStatus(t.status);
+  if (t.score != null) {
+    document.getElementById('score-display').textContent = `Score: ${Number(t.score).toFixed(1)}/10`;
+    document.getElementById('score-display').classList.remove('hidden');
+  }
+  if (t.status === 'done') {
+    document.getElementById('download-btn').classList.remove('hidden');
+  }
+  if (t.tokens_used) {
+    document.getElementById('token-counter').textContent = `${t.tokens_used.toLocaleString()} tokens`;
+  }
+}
+
+function renderWeaponPlan(plan) {
+  const box = document.getElementById('weapon-plan-box');
+  const tags = document.getElementById('weapon-tags');
+  const reasoning = document.getElementById('wp-reasoning');
+  box.classList.remove('hidden');
+
+  if (plan.weapons) {
+    tags.innerHTML = plan.weapons
+      .sort((a, b) => a.order - b.order)
+      .map(w => `<span class="weapon-tag">${w.name}</span>`)
+      .join('');
+  }
+  if (plan.reasoning) {
+    reasoning.textContent = plan.reasoning;
+  }
+}
+
+const timelineEntries = {};
+
+function addTimelineEntry(step, round, status) {
+  const key = `${step}-${round || 0}`;
+  if (timelineEntries[key]) return;
+
+  const tl = document.getElementById('timeline');
+  const div = document.createElement('div');
+  div.className = `tl-entry tl-${status}`;
+  div.id = `tl-${key}`;
+  div.innerHTML = `
+    <span class="tl-dot"></span>
+    <span class="tl-label">${stepLabel(step)}${round ? ` <em>r${round}</em>` : ''}</span>
+    <span class="tl-status">${status}</span>
+  `;
+  tl.appendChild(div);
+  timelineEntries[key] = div;
+}
+
+function updateTimelineEntry(step, round, status) {
+  const key = `${step}-${round || 0}`;
+  const el = document.getElementById(`tl-${key}`);
+  if (!el) return;
+  el.className = `tl-entry tl-${status}`;
+  el.querySelector('.tl-status').textContent = status;
+}
+
+function renderEvalResult(data) {
+  const score = data.score ?? 0;
+  const passed = data.passed ?? false;
+  const cls = passed ? 'eval-pass' : score >= 4 ? 'eval-warn' : 'eval-fail';
+  const issues = (data.issues || []).map(i => `<li>${escHtml(i)}</li>`).join('');
+  const suggestions = (data.suggestions || []).map(s => `<li>${escHtml(s)}</li>`).join('');
+  appendOutput(`
+    <div class="out-eval ${cls}">
+      <div class="eval-score">${score}/10 — ${passed ? 'PASSED' : 'FAILED'}</div>
+      <div class="eval-summary">${escHtml(data.summary || '')}</div>
+      ${issues ? `<div class="eval-section-label">Issues</div><ul class="eval-list">${issues}</ul>` : ''}
+      ${suggestions ? `<div class="eval-section-label">Suggestions</div><ul class="eval-list">${suggestions}</ul>` : ''}
+    </div>
+  `);
+}
+
+function stepLabel(step) {
+  const labels = {
+    weapon_select: 'Weapon selection', plan: 'Planning', code: 'Coding',
+    execute: 'Execution', evaluate: 'Evaluation', reflect: 'Reflection',
+    mirofish: 'MiroFish swarm', agency: 'Agency persona', impeccable: 'Impeccable design',
+    heretic: 'Heretic transform', promptfoo_eval: 'PromptFoo eval',
+    loop: 'AI loop', openviking: 'Memory',
+  };
+  return labels[step] || step;
+}
+
+// ── Artifact browser ─────────────────────────────────────────────────────────
+
+function addArtifact(path) {
+  if (!path || artifactFiles.has(path)) return;
+  artifactFiles.add(path);
+
+  const list = document.getElementById('artifact-list');
+  const empty = list.querySelector('.artifact-empty');
+  if (empty) empty.remove();
+
+  const item = document.createElement('div');
+  item.className = 'artifact-item';
+  item.innerHTML = `
+    <span class="artifact-icon">${fileIcon(path)}</span>
+    <span class="artifact-name">${escHtml(path)}</span>
+  `;
+  item.onclick = () => previewFile(path);
+  list.appendChild(item);
+}
+
+async function previewFile(path) {
+  activePreview = path;
+  try {
+    const res = await fetch(`/tasks/${TASK_ID}/files/${path}`);
+    const data = await res.json();
+    document.getElementById('preview-filename').textContent = path;
+    document.getElementById('preview-content').textContent = data.content;
+    document.getElementById('artifact-preview').classList.remove('hidden');
+  } catch(e) {
+    alert('Could not load file: ' + e.message);
+  }
+}
+
+function closePreview() {
+  document.getElementById('artifact-preview').classList.add('hidden');
+  activePreview = null;
+}
+
+function fileIcon(path) {
+  if (path.endsWith('.py')) return '🐍';
+  if (path.endsWith('.js') || path.endsWith('.ts')) return '⚡';
+  if (path.endsWith('.html')) return '🌐';
+  if (path.endsWith('.css')) return '🎨';
+  if (path.endsWith('.json')) return '{}';
+  if (path.endsWith('.md')) return '📝';
+  if (path.endsWith('.yml') || path.endsWith('.yaml')) return '⚙';
+  if (path.endsWith('.sh')) return '🔧';
+  return '📄';
+}
+
+function escHtml(s) {
+  if (typeof s !== 'string') s = String(s);
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+</script>
+{% endblock %}

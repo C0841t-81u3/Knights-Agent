@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}Knights-Agent — Command Your AI Arsenal{% endblock %}
+
+{% block content %}
+<div class="home-hero">
+  <div class="hero-text">
+    <h1 class="hero-title">
+      Command your<br>
+      <em>AI arsenal</em>
+    </h1>
+    <p class="hero-sub">
+      8 specialist weapons. One meta-agent. Any task.
+    </p>
+  </div>
+
+  <div class="weapon-badges">
+    <span class="badge badge-coral">Agency</span>
+    <span class="badge badge-coral">PromptFoo</span>
+    <span class="badge badge-coral">MiroFish</span>
+    <span class="badge badge-coral">NanoChat</span>
+    <span class="badge badge-purple">Impeccable</span>
+    <span class="badge badge-purple">Heretic</span>
+    <span class="badge badge-purple">OpenViking</span>
+    <span class="badge badge-purple">claw-code</span>
+  </div>
+
+  <div class="task-card">
+    <div class="task-card-header">
+      <span class="task-card-label">New task</span>
+    </div>
+    <div class="task-form">
+      <textarea
+        id="task-input"
+        class="task-textarea"
+        placeholder="Describe your task in natural language...&#10;&#10;Examples:&#10;• Build a complete SaaS landing page with pricing, features, and waitlist&#10;• Create a FastAPI REST API for a blog with auth and SQLite&#10;• Write a Python data pipeline that cleans CSV files and generates a summary report"
+        rows="7"
+      ></textarea>
+      <div class="task-form-footer">
+        <div class="task-hints">
+          <span class="hint">Weapons auto-selected by AI</span>
+          <span class="hint-dot">·</span>
+          <span class="hint">OpenRouter + Qwen3</span>
+        </div>
+        <button id="run-btn" class="btn-primary" onclick="submitTask()">
+          <span id="btn-text">Deploy</span>
+          <span id="btn-spinner" class="spinner hidden"></span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="sessions-section">
+  <h2 class="section-title">Recent missions</h2>
+  <div id="sessions-list" class="sessions-list">
+    <div class="loading-row">Loading...</div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function submitTask() {
+  const input = document.getElementById('task-input');
+  const prompt = input.value.trim();
+  if (!prompt) { input.focus(); return; }
+
+  const btn = document.getElementById('run-btn');
+  const btnText = document.getElementById('btn-text');
+  const spinner = document.getElementById('btn-spinner');
+
+  btn.disabled = true;
+  btnText.textContent = 'Deploying...';
+  spinner.classList.remove('hidden');
+
+  try {
+    const res = await fetch('/tasks', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({prompt})
+    });
+    const data = await res.json();
+    if (data.task_id) {
+      window.location.href = `/task/${data.task_id}`;
+    }
+  } catch(e) {
+    alert('Error: ' + e.message);
+    btn.disabled = false;
+    btnText.textContent = 'Deploy';
+    spinner.classList.add('hidden');
+  }
+}
+
+document.getElementById('task-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitTask();
+});
+
+async function loadSessions() {
+  try {
+    const res = await fetch('/tasks');
+    const tasks = await res.json();
+    const el = document.getElementById('sessions-list');
+    if (!tasks.length) {
+      el.innerHTML = '<div class="empty-state">No missions yet. Deploy your first task above.</div>';
+      return;
+    }
+    el.innerHTML = tasks.map(t => `
+      <a href="/task/${t.task_id}" class="session-row">
+        <div class="session-info">
+          <span class="session-prompt">${escHtml(t.prompt)}</span>
+          <span class="session-meta">${formatDate(t.created_at)}</span>
+        </div>
+        <div class="session-right">
+          <span class="status-pill status-${t.status}">${t.status}</span>
+          ${t.score != null ? `<span class="score-badge">${t.score.toFixed(1)}/10</span>` : ''}
+        </div>
+      </a>
+    `).join('');
+  } catch(e) {
+    document.getElementById('sessions-list').innerHTML = '<div class="empty-state">Could not load sessions.</div>';
+  }
+}
+
+function escHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function formatDate(iso) {
+  return new Date(iso).toLocaleString(undefined, {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+}
+
+loadSessions();
+</script>
+{% endblock %}
