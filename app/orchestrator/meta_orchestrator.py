@@ -1,184 +1,151 @@
-import json
+"""
+Meta-orchestrator — top-level brain of Knights-agent.
+
+1. Call tool_selector to decide which weapons to deploy
+2. Run pre-loop weapons: OpenViking, Heretic, MiroFish, Agency, Impeccable
+3. Run the AI loop engine
+4. Run post-loop: PromptFoo eval
+5. Store session to OpenViking memory
+"""
+import logging
 import uuid
-import asyncio
-from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Optional
 
 from app.llm.client import OpenRouterClient
-from app.llm.router import model_for_step
-from app.llm.prompts import WEAPON_SELECTION_PROMPT
-from app.weapons import (
-    AgencyAdapter, PromptFooAdapter, MiroFishAdapter,
-    NanoChatAdapter, ImpeccableAdapter, HereticAdapter,
-    OpenVikingAdapter, ClawCodeAdapter,
-)
+from app.orchestrator import tool_selector
 from app.orchestrator.loop import run_loop
+from app.weapons.agency import AgencyAdapter
+from app.weapons.clawcode import ClawCodeAdapter
+from app.weapons.heretic import HereticAdapter
+from app.weapons.impeccable import ImpeccableAdapter
+from app.weapons.mirofish import MiroFishAdapter
+from app.weapons.openviking import OpenVikingAdapter
+from app.weapons.promptfoo import PromptFooAdapter
 from app.config import settings
+
+log = logging.getLogger(__name__)
 
 
 def build_weapons(client: OpenRouterClient) -> dict:
-    """Instantiate all 8 weapon adapters."""
     cfg = {"memory_root": str(settings.memory_root)}
     return {
-        "agency":      AgencyAdapter(cfg, client),
-        "promptfoo":   PromptFooAdapter(cfg, client),
-        "mirofish":    MiroFishAdapter({"num_branches": 3}, client),
-        "nanochat":    NanoChatAdapter(cfg, client),
-        "impeccable":  ImpeccableAdapter(cfg, client),
-        "heretic":     HereticAdapter(cfg),
-        "openviking":  OpenVikingAdapter(cfg),
-        "clawcode":    ClawCodeAdapter(cfg, client),
+        "agency":     AgencyAdapter(cfg, client),
+        "promptfoo":  PromptFooAdapter(cfg, client),
+        "mirofish":   MiroFishAdapter({"num_branches": 3}, client),
+        "impeccable": ImpeccableAdapter(cfg, client),
+        "heretic":    HereticAdapter(cfg),
+        "openviking": OpenVikingAdapter(cfg),
+        "clawcode":   ClawCodeAdapter(cfg, client),
     }
 
 
 class MetaOrchestrator:
     def __init__(self, client: OpenRouterClient):
-        self.client = client
+        self.client  = client
         self.weapons = build_weapons(client)
 
-    async def select_weapons(self, task: str) -> dict:
-        """Ask Qwen3-235B to reason about which weapons to deploy."""
-        try:
-            resp = await self.client.complete(
-                model=model_for_step("weapon_select"),
-                messages=[
-                    {"role": "system", "content": WEAPON_SELECTION_PROMPT},
-                    {"role": "user", "content": f"Task:\n{task}"},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.2,
-                max_tokens=1024,
-            )
-            plan = json.loads(resp["choices"][0]["message"]["content"])
-        except Exception as e:
-            # Safe fallback: minimal weapon set
-            plan = {
-                "task_type": "backend",
-                "complexity": "medium",
-                "domain_tags": ["code"],
-                "weapons": [
-                    {"name": "agency", "role": "implement the solution", "order": 1},
-                    {"name": "clawcode", "role": "execute and write files", "order": 2},
-                    {"name": "openviking", "role": "memory", "order": 3},
-                ],
-                "agency_persona": "senior_engineer",
-                "use_heretic": False,
-                "use_mirofish": False,
-                "reasoning": f"Fallback due to weapon selection error: {e}",
-            }
-        return plan
-
-    async def run(self, task: str, task_id: str | None = None) -> AsyncIterator[dict]:
-        """
-        Full orchestration pipeline. Yields SSE-compatible event dicts.
-        """
-        task_id = task_id or str(uuid.uuid4())[:8]
+    async def run(self, task: str, task_id: Optional[str] = None) -> AsyncIterator[dict]:
+        task_id   = task_id or str(uuid.uuid4())[:12]
         workspace = settings.workspace_base / task_id
         workspace.mkdir(parents=True, exist_ok=True)
 
-        # Set workspace on clawcode
         clawcode: ClawCodeAdapter = self.weapons["clawcode"]
         clawcode.set_workspace(workspace)
 
         yield {"type": "orchestration_start", "task_id": task_id, "workspace": str(workspace)}
 
-        # ── 1. SELECT WEAPONS ────────────────────────────────────────────
+        # 1. SELECT WEAPONS
         yield {"type": "step_start", "step": "weapon_select"}
-        weapon_plan = await self.select_weapons(task)
-        yield {"type": "weapon_plan", "data": weapon_plan}
+        plan = await tool_selector.select(task=task, client=self.client)
+        yield {"type": "weapon_plan", "data": plan.to_dict()}
 
         context: dict = {
-            "weapon_plan": weapon_plan,
-            "agency_persona": weapon_plan.get("agency_persona", "senior_engineer"),
+            "weapon_plan":    plan.to_dict(),
+            "agency_persona": plan.agency_persona,
         }
 
-        # ── 2. RETRIEVE MEMORY ───────────────────────────────────────────
+        # 2. OPENVIKING — retrieve memory
         openviking: OpenVikingAdapter = self.weapons["openviking"]
-        mem_result = await openviking.execute(task, {"action": "retrieve", "query": task})
-        if mem_result.success and mem_result.output:
-            context["openviking"] = mem_result.output
+        mem = await openviking.execute(task, {"action": "retrieve", "query": task})
+        if mem.success and mem.output:
+            context["openviking"] = mem.output
+            mem_ctx = openviking.build_memory_context(task)
+            if mem_ctx:
+                context["memory"] = mem_ctx
             yield {"type": "weapon_result", "weapon": "openviking",
-                   "data": f"Loaded {len(mem_result.output)} memory entries"}
+                   "data": f"Retrieved {len(mem.output)} memory entries"}
 
-        # ── 3. APPLY HERETIC (if needed) ─────────────────────────────────
+        # 3. HERETIC
         active_task = task
-        if weapon_plan.get("use_heretic"):
+        if plan.use_heretic or HereticAdapter.should_activate(task, plan):
             yield {"type": "step_start", "step": "heretic"}
-            h_result = await self.weapons["heretic"].execute(task, {})
-            if h_result.success:
-                active_task = h_result.output
+            h = await self.weapons["heretic"].execute(task, {})
+            if h.success:
+                active_task = h.output
             yield {"type": "weapon_result", "weapon": "heretic", "data": "Prompt transformed"}
 
-        # ── 4. MIROFISH SWARM PLANNING (if needed) ───────────────────────
-        if weapon_plan.get("use_mirofish"):
+        # 4. MIROFISH
+        if plan.use_mirofish or plan.has("mirofish"):
             yield {"type": "step_start", "step": "mirofish"}
-            mf_result = await self.weapons["mirofish"].execute(active_task, context)
-            if mf_result.success:
-                context["mirofish"] = mf_result.output
+            mf = await self.weapons["mirofish"].execute(active_task, context)
+            if mf.success:
+                context["mirofish"] = mf.output
             yield {"type": "weapon_result", "weapon": "mirofish",
-                   "data": mf_result.output[:300] if mf_result.success else mf_result.error}
+                   "data": str(mf.output)[:300] if mf.success else mf.error}
 
-        # ── 5. AGENCY PERSONA CONTEXT ────────────────────────────────────
-        active_weapons = {w["name"] for w in weapon_plan.get("weapons", [])}
-        if "agency" in active_weapons:
+        # 5. AGENCY
+        if plan.has("agency"):
             yield {"type": "step_start", "step": "agency"}
-            ag_result = await self.weapons["agency"].execute(active_task, context)
-            if ag_result.success:
-                context["agency"] = ag_result.output
+            ag = await self.weapons["agency"].execute(active_task, context)
+            if ag.success:
+                context["agency"] = ag.output
             yield {"type": "weapon_result", "weapon": "agency",
-                   "data": ag_result.output[:300] if ag_result.success else ag_result.error}
+                   "data": str(ag.output)[:300] if ag.success else ag.error}
 
-        # ── 6. IMPECCABLE DESIGN PREP (if frontend task) ─────────────────
-        if "impeccable" in active_weapons and weapon_plan.get("task_type") in ("frontend", "fullstack"):
+        # 6. IMPECCABLE
+        if plan.has("impeccable") and plan.task_type in ("frontend", "fullstack"):
             yield {"type": "step_start", "step": "impeccable"}
-            im_result = await self.weapons["impeccable"].execute(active_task, context)
-            if im_result.success:
-                context["impeccable_design"] = im_result.output
-            yield {"type": "weapon_result", "weapon": "impeccable",
-                   "data": "Design context generated"}
+            im = await self.weapons["impeccable"].execute(active_task, {"mode": "context"})
+            if im.success:
+                context["impeccable_design"] = im.output
+            yield {"type": "weapon_result", "weapon": "impeccable", "data": "Design context injected"}
 
-        # ── 7. CORE AI LOOP ───────────────────────────────────────────────
+        # 7. AI LOOP
         yield {"type": "step_start", "step": "loop"}
+        loop_result = {}
         async for event in run_loop(
-            task=active_task,
-            workspace=workspace,
-            client=self.client,
-            context=context,
-            weapon_plan=weapon_plan,
-            clawcode=clawcode,
+            task=active_task, workspace=workspace, client=self.client,
+            context=context, weapon_plan=plan, clawcode=clawcode,
         ):
             yield event
-
             if event.get("type") == "loop_done":
                 loop_result = event
 
-        # ── 8. PROMPTFOO EVAL ─────────────────────────────────────────────
-        if "promptfoo" in active_weapons:
+        # 8. PROMPTFOO EVAL
+        if plan.has("promptfoo"):
             yield {"type": "step_start", "step": "promptfoo_eval"}
-            workspace_files = clawcode._list_workspace()
-            files_summary = "\n".join(
-                f"  {f}: {(workspace / f).stat().st_size} bytes"
-                for f in (workspace_files.output or [])
-            )
-            pf_result = await self.weapons["promptfoo"].execute(active_task, {
+            ws_files = clawcode._list_workspace()
+            pf = await self.weapons["promptfoo"].execute(active_task, {
                 "mode": "llm_eval",
-                "exec_output": context.get("last_exec_output", ""),
-                "files_summary": files_summary,
+                "exec_output": loop_result.get("summary", ""),
+                "files_summary": "\n".join(ws_files.output or []),
             })
-            yield {"type": "weapon_result", "weapon": "promptfoo", "data": pf_result.output}
+            yield {"type": "weapon_result", "weapon": "promptfoo",
+                   "data": pf.output if pf.success else pf.error}
 
-        # ── 9. STORE TO MEMORY ────────────────────────────────────────────
+        # 9. STORE TO MEMORY
         await openviking.execute(active_task, {
-            "action": "store",
-            "key": task[:50].replace(" ", "_").replace("/", "-"),
+            "action": "store", "key": f"{task_id}_{task[:40]}",
             "category": "sessions",
             "value": {
-                "task": task,
-                "task_id": task_id,
-                "weapon_plan": weapon_plan,
+                "task": task, "task_id": task_id,
+                "weapon_plan": plan.to_dict(),
                 "workspace": str(workspace),
-                "passed": loop_result.get("passed", False) if "loop_result" in dir() else False,
-                "score": loop_result.get("score", 0) if "loop_result" in dir() else 0,
+                "passed": loop_result.get("passed", False),
+                "score": loop_result.get("score", 0),
+                "rounds": loop_result.get("rounds", 0),
+                "tokens": loop_result.get("tokens", 0),
+                "files": loop_result.get("files", []),
             },
         })
 
