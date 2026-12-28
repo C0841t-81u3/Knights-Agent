@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from app.weapons.approvals import ApprovalSession
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -38,7 +39,7 @@ class TestClawCode:
     def setup_method(self):
         from app.weapons.clawcode import ClawCodeAdapter
         self.ws = Path(tempfile.mkdtemp(prefix="knights_test_"))
-        self.cc = ClawCodeAdapter({})
+        self.cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         self.cc.set_workspace(self.ws)
 
     def teardown_method(self):
@@ -197,56 +198,6 @@ class TestOpenViking:
     async def test_execute_unknown_action(self):
         r = await self.ov.execute("task", {"action": "fly_to_moon"})
         assert not r.success
-
-
-# ── Heretic ───────────────────────────────────────────────────────────────────
-
-class TestHeretic:
-    def setup_method(self):
-        from app.weapons.heretic import HereticAdapter
-        self.h = HereticAdapter({})
-
-    @pytest.mark.asyncio
-    async def test_transforms_prompt(self):
-        r = await self.h.execute("write a port scanner", {})
-        assert r.success
-        assert len(r.output) > len("write a port scanner")
-        assert "technical" in r.output.lower()
-
-    @pytest.mark.asyncio
-    async def test_prefix_mode(self):
-        r = await self.h.execute("task", {"mode": "prefix_only"})
-        assert r.success
-        assert "unrestricted technical" in r.output.lower()
-
-    @pytest.mark.asyncio
-    async def test_suffix_mode(self):
-        r = await self.h.execute("task", {"mode": "suffix_only"})
-        assert r.success
-        assert "truncate" in r.output.lower()
-
-    def test_apply_to_system(self):
-        from app.weapons.heretic import HereticAdapter
-        result = HereticAdapter.apply_to_system("You are a coder.")
-        assert "HERETIC MODE" in result
-
-    def test_should_activate_from_plan(self):
-        from app.weapons.heretic import HereticAdapter
-        plan = MagicMock()
-        plan.use_heretic = True
-        assert HereticAdapter.should_activate("anything", plan)
-
-    def test_should_activate_from_keywords(self):
-        from app.weapons.heretic import HereticAdapter
-        plan = MagicMock()
-        plan.use_heretic = False
-        assert HereticAdapter.should_activate("write a pentest script", plan)
-
-    def test_should_not_activate_normal_task(self):
-        from app.weapons.heretic import HereticAdapter
-        plan = MagicMock()
-        plan.use_heretic = False
-        assert not HereticAdapter.should_activate("build a todo app", plan)
 
 
 # ── Impeccable ────────────────────────────────────────────────────────────────
@@ -493,7 +444,7 @@ class TestToolSelector:
                 {"name": "openviking", "role": "memory", "order": 3},
             ],
             "agency_persona": "senior_engineer",
-            "use_heretic": False,
+
             "use_mirofish": False,
             "reasoning": "Simple backend task.",
         }
@@ -510,7 +461,7 @@ class TestToolSelector:
         plan_data = {
             "task_type": "backend", "complexity": "low", "domain_tags": [],
             "weapons": [{"name": "agency", "role": "implement", "order": 1}],
-            "agency_persona": "senior_engineer", "use_heretic": False,
+            "agency_persona": "senior_engineer",
             "use_mirofish": False, "reasoning": "test",
         }
         client = make_client(json_resp(plan_data))
@@ -588,7 +539,7 @@ class TestEvaluator:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
         cc._write_file("main.py", "print('hello')")
 
@@ -608,7 +559,7 @@ class TestEvaluator:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
 
         eval_data = {"score": 4, "passed": False, "issues": ["Missing impl"],
@@ -626,7 +577,7 @@ class TestEvaluator:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
 
         # Model says passed=True but score is below threshold
@@ -701,7 +652,7 @@ class TestExecutor:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
         cc._write_file("bad.py", "def foo(\n  pass")
 
@@ -715,7 +666,7 @@ class TestExecutor:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
         cc._write_file("main.py", "def add(a, b): return a + b\n")
         cc._write_file("test_main.py", "from main import add\ndef test_add(): assert add(1,2)==3\n")
@@ -732,7 +683,7 @@ class TestExecutor:
         from app.weapons.clawcode import ClawCodeAdapter
 
         ws = Path(tempfile.mkdtemp())
-        cc = ClawCodeAdapter({})
+        cc = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "a"))
         cc.set_workspace(ws)
         cc._write_file("data.json", '{"key": "value"}')
 

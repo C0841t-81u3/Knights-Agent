@@ -6,8 +6,7 @@ import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -16,6 +15,7 @@ from app.db.models import create_db
 from app.routers.tasks import router as tasks_router
 from app.routers.sessions import router as sessions_router
 from app.routers.artifacts import router as artifacts_router
+from app.web_security import COOKIE, TOKEN, protect_request, valid_token
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,23 +34,20 @@ async def lifespan(app: FastAPI):
         (settings.memory_root / sub).mkdir(parents=True, exist_ok=True)
     log.info("Knights-Agent started — workspaces: %s  memory: %s",
              settings.workspace_base, settings.memory_root)
+    if not settings.web_token:
+        log.warning("Temporary web login token: %s", TOKEN)
     yield
     # Shutdown — nothing needed
 
 
 app = FastAPI(
     title="Knights-Agent",
-    description="Meta-agent harness with 7 specialist weapons powered by OpenRouter + Qwen3",
+    description="Meta-agent harness with 6 specialist weapons powered by OpenRouter + Qwen3",
     version="0.2.0",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.middleware("http")(protect_request)
 
 _static_dir = os.path.join(os.path.dirname(__file__), "ui/static")
 _template_dir = os.path.join(os.path.dirname(__file__), "ui/templates")
@@ -62,6 +59,41 @@ templates = Jinja2Templates(directory=_template_dir)
 app.include_router(tasks_router)
 app.include_router(sessions_router)
 app.include_router(artifacts_router)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page():
+    return """<!doctype html><html lang="en"><title>Knights login</title>
+    <h1>Knights login</h1><form method="post" action="/login">
+    <label>Web token <input type="password" name="token" required autocomplete="current-password"></label>
+    <button type="submit">Sign in</button></form></html>"""
+
+
+@app.post("/login")
+async def login(request: Request):
+    from urllib.parse import parse_qs
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 4096:
+            return HTMLResponse("Request too large", status_code=413)
+    try:
+        token = parse_qs(body.decode("utf-8")).get("token", [""])[0]
+    except UnicodeError:
+        token = ""
+    if not valid_token(token):
+        return HTMLResponse("Invalid token", status_code=401)
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(COOKIE, TOKEN, httponly=True, secure=request.url.scheme == "https",
+                        samesite="strict", max_age=43200)
+    return response
+
+
+@app.post("/logout")
+async def logout():
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(COOKIE)
+    return response
 
 
 # ── UI routes ─────────────────────────────────────────────────────────────────
@@ -88,7 +120,7 @@ async def health():
     return {
         "status":  "ok",
         "version": "0.2.0",
-        "weapons": 7,
+        "weapons": 6,
         "models": {
             "high":   settings.model_high,
             "medium": settings.model_medium,

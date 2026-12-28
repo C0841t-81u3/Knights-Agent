@@ -30,7 +30,6 @@ class WeaponPlan:
     domain_tags: list[str]
     weapons: list[WeaponEntry]
     agency_persona: str
-    use_heretic: bool
     use_mirofish: bool
     reasoning: str
     _raw: dict = field(default_factory=dict)
@@ -54,7 +53,6 @@ class WeaponPlan:
             "domain_tags":   self.domain_tags,
             "weapons":       [{"name": w.name, "role": w.role, "order": w.order} for w in self.weapons],
             "agency_persona": self.agency_persona,
-            "use_heretic":   self.use_heretic,
             "use_mirofish":  self.use_mirofish,
             "reasoning":     self.reasoning,
         }
@@ -156,7 +154,6 @@ def _parse_plan(data: dict) -> WeaponPlan:
     tags       = data.get("domain_tags", [])
     reasoning  = data.get("reasoning", "")
     persona    = data.get("agency_persona", "senior_engineer")
-    heretic    = bool(data.get("use_heretic", False))
     mirofish   = bool(data.get("use_mirofish", False))
 
     raw_weapons = data.get("weapons", [])
@@ -165,7 +162,7 @@ def _parse_plan(data: dict) -> WeaponPlan:
 
     for w in raw_weapons:
         name = w.get("name", "")
-        if not name or name in names_seen:
+        if name not in {"agency", "clawcode", "impeccable", "mirofish", "openviking", "promptfoo"} or name in names_seen:
             continue
         names_seen.add(name)
         entries.append(WeaponEntry(
@@ -186,8 +183,6 @@ def _parse_plan(data: dict) -> WeaponPlan:
     # Sync flags with weapon list
     if mirofish and "mirofish" not in names_seen:
         entries.append(WeaponEntry(name="mirofish", role="swarm planning", order=1))
-    if heretic and "heretic" not in names_seen:
-        entries.append(WeaponEntry(name="heretic", role="prompt transform", order=0))
 
     return WeaponPlan(
         task_type=task_type,
@@ -195,7 +190,6 @@ def _parse_plan(data: dict) -> WeaponPlan:
         domain_tags=tags,
         weapons=entries,
         agency_persona=persona,
-        use_heretic=heretic,
         use_mirofish=mirofish,
         reasoning=reasoning,
         _raw=data,
@@ -234,7 +228,6 @@ def _heuristic_plan(task: str) -> WeaponPlan:
         domain_tags=[rule_key],
         weapons=entries,
         agency_persona=rule["persona"],
-        use_heretic=False,
         use_mirofish=rule_key == "research",
         reasoning=f"Heuristic fallback: detected task type '{rule_key}'",
     )

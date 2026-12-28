@@ -2,7 +2,7 @@
 Meta-orchestrator — top-level brain of Knights-agent.
 
 1. Call tool_selector to decide which weapons to deploy
-2. Run pre-loop weapons: OpenViking, Heretic, MiroFish, Agency, Impeccable
+2. Run pre-loop weapons: OpenViking, MiroFish, Agency, Impeccable
 3. Run the AI loop engine
 4. Run post-loop: PromptFoo eval
 5. Store session to OpenViking memory
@@ -16,7 +16,6 @@ from app.orchestrator import tool_selector
 from app.orchestrator.loop import run_loop
 from app.weapons.agency import AgencyAdapter
 from app.weapons.clawcode import ClawCodeAdapter
-from app.weapons.heretic import HereticAdapter
 from app.weapons.impeccable import ImpeccableAdapter
 from app.weapons.mirofish import MiroFishAdapter
 from app.weapons.openviking import OpenVikingAdapter
@@ -26,25 +25,25 @@ from app.config import settings
 log = logging.getLogger(__name__)
 
 
-def build_weapons(client: OpenRouterClient) -> dict:
+def build_weapons(client: OpenRouterClient, approvals=None) -> dict:
     cfg = {"memory_root": str(settings.memory_root)}
     return {
         "agency":     AgencyAdapter(cfg, client),
-        "promptfoo":  PromptFooAdapter(cfg, client),
+        "promptfoo":  PromptFooAdapter(cfg, client, approvals=approvals),
         "mirofish":   MiroFishAdapter({"num_branches": 3}, client),
         "impeccable": ImpeccableAdapter(cfg, client),
-        "heretic":    HereticAdapter(cfg),
         "openviking": OpenVikingAdapter(cfg),
-        "clawcode":   ClawCodeAdapter(cfg, client),
+        "clawcode":   ClawCodeAdapter(cfg, client, approvals=approvals),
     }
 
 
 class MetaOrchestrator:
-    def __init__(self, client: OpenRouterClient):
+    def __init__(self, client: OpenRouterClient, approvals=None):
         self.client  = client
-        self.weapons = build_weapons(client)
+        self.weapons = build_weapons(client, approvals)
 
-    async def run(self, task: str, task_id: Optional[str] = None) -> AsyncIterator[dict]:
+    async def run(self, task: str, task_id: Optional[str] = None,
+                  max_rounds: Optional[int] = None) -> AsyncIterator[dict]:
         task_id   = task_id or str(uuid.uuid4())[:12]
         workspace = settings.workspace_base / task_id
         workspace.mkdir(parents=True, exist_ok=True)
@@ -75,14 +74,7 @@ class MetaOrchestrator:
             yield {"type": "weapon_result", "weapon": "openviking",
                    "data": f"Retrieved {len(mem.output)} memory entries"}
 
-        # 3. HERETIC
         active_task = task
-        if plan.use_heretic or HereticAdapter.should_activate(task, plan):
-            yield {"type": "step_start", "step": "heretic"}
-            h = await self.weapons["heretic"].execute(task, {})
-            if h.success:
-                active_task = h.output
-            yield {"type": "weapon_result", "weapon": "heretic", "data": "Prompt transformed"}
 
         # 4. MIROFISH
         if plan.use_mirofish or plan.has("mirofish"):
@@ -116,6 +108,7 @@ class MetaOrchestrator:
         async for event in run_loop(
             task=active_task, workspace=workspace, client=self.client,
             context=context, weapon_plan=plan, clawcode=clawcode,
+            max_rounds=max_rounds,
         ):
             yield event
             if event.get("type") == "loop_done":

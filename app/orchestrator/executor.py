@@ -10,6 +10,8 @@ Responsibilities:
 """
 import asyncio
 import logging
+import shlex
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -46,6 +48,7 @@ class ExecutionResult:
                 {
                     "step":    s.step,
                     "success": s.success,
+                    "exit_code": s.exit_code,
                     "output":  s.output[:1000],
                 }
                 for s in self.steps
@@ -97,18 +100,44 @@ async def run(
     # ── 2. Install dependencies ───────────────────────────────────────────────
     deps = plan.get("dependencies", [])
     if deps:
-        dep_str = " ".join(f'"{d}"' for d in deps)
+        try:
+            venv = clawcode._safe_path(".venv")
+        except PermissionError as exc:
+            steps.append(StepResult("create_venv", False, str(exc), -1))
+            return _build_result(steps)
+        try:
+            bin_dir = clawcode._safe_path(".venv/bin")
+            cfg = clawcode._safe_path(".venv/pyvenv.cfg")
+        except PermissionError as exc:
+            steps.append(StepResult("create_venv", False, str(exc), -1))
+            return _build_result(steps)
+        if venv.exists() and not (cfg.is_file() and (bin_dir / "python").exists()):
+            steps.append(StepResult("create_venv", False, "Existing .venv is incomplete", -1))
+            return _build_result(steps)
+        if not venv.exists():
+            create_res = await clawcode._bash_exec(
+                f"{shlex.quote(sys.executable)} -m venv .venv", timeout=120,
+            )
+            steps.append(StepResult(
+                "create_venv", create_res.success, create_res.output[:800] or create_res.error,
+                create_res.metadata.get("exit_code", 0 if create_res.success else -1),
+            ))
+            if not create_res.success:
+                return _build_result(steps)
+        dep_str = " ".join(shlex.quote(d) for d in deps)
         install_res = await clawcode._bash_exec(
-            f"pip install {dep_str} -q --break-system-packages 2>&1 || true",
-            timeout=120,
+            f".venv/bin/python -I -m pip install -q -- {dep_str} 2>&1",
+            timeout=120, action="dependency install",
         )
         steps.append(StepResult(
             step="install_deps",
             success=install_res.success,
-            output=install_res.output[:800],
-            exit_code=install_res.metadata.get("exit_code", 0),
+            output=(install_res.output or install_res.error)[:800],
+            exit_code=install_res.metadata.get("exit_code", 0 if install_res.success else -1),
         ))
         log.debug("Dependency install exit_code=%s", install_res.metadata.get("exit_code"))
+        if not install_res.success:
+            return _build_result(steps)
 
     # ── 3. Run tests ──────────────────────────────────────────────────────────
     test_command = plan.get("test_command")
@@ -116,40 +145,41 @@ async def run(
 
     if test_command:
         res = await clawcode._bash_exec(
-            f"{test_command} 2>&1 || true",
+            f"{test_command} 2>&1",
             timeout=timeout,
         )
         steps.append(StepResult(
             step="test_suite",
             success=res.success,
             output=res.output[:3000],
-            exit_code=res.metadata.get("exit_code", 0),
+            exit_code=res.metadata.get("exit_code", 0 if res.success else -1),
         ))
         return _build_result(steps, test_command=test_command)
 
     if test_files:
-        cmd = f"python -m pytest {' '.join(test_files)} -v --tb=short 2>&1 || true"
+        cmd = f"python -m pytest {' '.join(shlex.quote(f) for f in test_files)} -v --tb=short 2>&1"
         res = await clawcode._bash_exec(cmd, timeout=timeout)
         steps.append(StepResult(
             step="pytest",
             success=res.success,
             output=res.output[:3000],
-            exit_code=res.metadata.get("exit_code", 0),
+            exit_code=res.metadata.get("exit_code", 0 if res.success else -1),
         ))
         return _build_result(steps, test_command=cmd)
 
     # ── 4. Smoke test — entry point ───────────────────────────────────────────
     entry = plan.get("entry_point") or _guess_entry_point(workspace_files)
     if entry:
+        quoted_entry = shlex.quote(entry)
         res = await clawcode._bash_exec(
-            f"python {entry} --help 2>&1 || python {entry} 2>&1 | head -30 || true",
+            f"python {quoted_entry} --help 2>&1 || python {quoted_entry} 2>&1",
             timeout=min(timeout, 15),
         )
         steps.append(StepResult(
             step="smoke_test",
             success=res.success,
             output=res.output[:1500],
-            exit_code=res.metadata.get("exit_code", 0),
+            exit_code=res.metadata.get("exit_code", 0 if res.success else -1),
         ))
         return _build_result(steps)
 

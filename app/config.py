@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings
+from pydantic import Field
 from pathlib import Path
 
 
@@ -26,8 +27,12 @@ class Settings(BaseSettings):
 
     # UI
     secret_key: str = "change-me-in-production"
+    web_token: str = Field(default="", validation_alias="KNIGHTS_WEB_TOKEN")
+    web_allowed_hosts: str = Field(default="localhost,127.0.0.1,::1",
+                                   validation_alias="KNIGHTS_WEB_ALLOWED_HOSTS")
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    # Read deployment values from the process environment, never a project file.
+    model_config = {"extra": "ignore", "protected_namespaces": ()}
 
 
 settings = Settings()

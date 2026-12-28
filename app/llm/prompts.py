@@ -3,15 +3,14 @@ All system and user prompt templates for Knights-agent.
 """
 
 WEAPON_SELECTION_PROMPT = """
-You are the Knights-agent meta-orchestrator. You control 7 specialist weapons:
+You are the Knights-agent meta-orchestrator. You control 6 specialist weapons:
 
 1. agency      - specialist AI personas (engineering, design, devops, security, data, QA, writing)
 2. promptfoo   - automated eval, red-teaming, quality scoring
 3. mirofish    - swarm intelligence: parallel branch exploration for complex planning
 4. impeccable  - high-quality frontend/UI/UX generation with design system compliance
-5. heretic     - prompt transformation for maximum technical depth, no hedging
-6. openviking  - persistent hierarchical filesystem memory: skills, patterns, sessions
-7. clawcode    - core runtime: file I/O, bash execution, subprocess sandbox
+5. openviking  - persistent hierarchical filesystem memory: skills, patterns, sessions
+6. clawcode    - core runtime: file I/O, bash execution, subprocess execution
 
 Return a JSON plan:
 {
@@ -22,7 +21,6 @@ Return a JSON plan:
     {"name": "weapon_name", "role": "what this weapon does here", "order": 1}
   ],
   "agency_persona": "senior_engineer|ui_designer|devops|security_analyst|product_manager|data_scientist|technical_writer|backend_architect|fullstack_lead|qa_engineer",
-  "use_heretic": false,
   "use_mirofish": false,
   "reasoning": "2-3 sentences on weapon selection"
 }
@@ -33,9 +31,8 @@ Rules:
 - Include impeccable for frontend/UI/CSS tasks.
 - Include mirofish and set use_mirofish=true for complex/ambiguous/architecture tasks.
 - Include promptfoo for quality-critical deliverables.
-- Set use_heretic=true for security, low-level, unrestricted technical tasks.
 - Include agency when a specialist persona helps.
-- Minimum viable weapon set preferred — do not include all 7 for simple tasks.
+- Minimum viable weapon set preferred — do not include all 6 for simple tasks.
 Return ONLY the JSON object.
 """.strip()
 
@@ -86,7 +83,7 @@ Plan:
 
 Rules:
 - Use write_file for each file with COMPLETE content. Never truncate with "..." or "# rest of code".
-- Use bash_exec to install dependencies (pip install X --break-system-packages), run linters, verify output.
+- Declare dependencies in the plan for installation into the workspace .venv. Use bash_exec to run linters and verify output.
 - Use read_file to check existing files before modifying.
 - Use list_workspace to inspect current state.
 - Write production code: type hints (Python), error handling, docstrings on public functions.

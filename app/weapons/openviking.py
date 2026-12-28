@@ -15,6 +15,8 @@ Structure:
 import json
 import logging
 import time
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -41,7 +43,7 @@ class OpenVikingAdapter(WeaponAdapter):
 
     def _init_dirs(self):
         for cat in CATEGORIES:
-            (self.root / cat).mkdir(parents=True, exist_ok=True)
+            self._category_dir(cat).mkdir(parents=True, exist_ok=True)
 
     # ── WeaponAdapter.execute dispatch ────────────────────────────────────────
 
@@ -72,20 +74,43 @@ class OpenVikingAdapter(WeaponAdapter):
 
     # ── Core operations ───────────────────────────────────────────────────────
 
+    def _category_dir(self, category: str) -> Path:
+        if category not in CATEGORIES:
+            raise ValueError("Invalid memory category")
+        directory = self.root / category
+        if directory.is_symlink() or not directory.resolve().is_relative_to(self.root.resolve()):
+            raise ValueError("Invalid memory directory")
+        return directory
+
+    def _memory_files(self, category: str | None):
+        categories = (category,) if category else CATEGORIES
+        directories = [self._category_dir(cat) for cat in categories]
+        for directory in directories:
+            for path in directory.rglob("*.json"):
+                if (not path.is_symlink() and not path.parent.is_symlink()
+                        and path.resolve().is_relative_to(directory.resolve())
+                        and path.is_file() and path.stat().st_nlink == 1):
+                    yield path
+
     def _store(self, key: str, value: Any, category: str = "sessions") -> WeaponResult:
         """Store a JSON-serialisable value under key in the given category."""
-        if category not in CATEGORIES:
-            category = "sessions"
-
         safe_key = _slugify(key)
-        target = self.root / category / f"{safe_key}.json"
 
         if isinstance(value, dict):
             value["_stored_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             value["_key"] = safe_key
 
         try:
-            target.write_text(json.dumps(value, indent=2, default=str), encoding="utf-8")
+            directory = self._category_dir(category)
+            target = directory / f"{safe_key}.json"
+            fd, temporary = tempfile.mkstemp(dir=directory)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump(value, file, indent=2, default=str)
+                os.replace(temporary, target)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
             rel = str(target.relative_to(self.root))
             log.debug("OpenViking store: %s/%s.json", category, safe_key)
             return WeaponResult(weapon=self.name, success=True, output=rel)
@@ -102,13 +127,16 @@ class OpenVikingAdapter(WeaponAdapter):
         Fuzzy text search across memory files.
         Returns top-3 matching entries sorted by relevance score.
         """
+        from app.safe_files import read_workspace_text
         query_lower = query.lower()
-        search_root = (self.root / category) if category and category in CATEGORIES else self.root
         results = []
-
-        for path in search_root.rglob("*.json"):
+        try:
+            paths = list(self._memory_files(category))
+        except (ValueError, OSError) as exc:
+            return WeaponResult(weapon=self.name, success=False, output=[], error=str(exc))
+        for path in paths:
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(read_workspace_text(self.root, path))
                 text = json.dumps(data).lower()
                 # Score = number of query words found in the document
                 score = sum(1 for word in query_lower.split() if word in text)
@@ -133,13 +161,20 @@ class OpenVikingAdapter(WeaponAdapter):
 
     def _list_keys(self, category: str = "") -> WeaponResult:
         """List all stored keys, optionally filtered by category."""
-        search_root = (self.root / category) if category and category in CATEGORIES else self.root
-        keys = [str(p.relative_to(self.root)) for p in search_root.rglob("*.json")]
+        try:
+            keys = [str(p.relative_to(self.root)) for p in self._memory_files(category)]
+        except (ValueError, OSError) as exc:
+            return WeaponResult(weapon=self.name, success=False, output=[], error=str(exc))
         return WeaponResult(weapon=self.name, success=True, output=sorted(keys))
 
     def _delete(self, key: str, category: str = "sessions") -> WeaponResult:
         safe_key = _slugify(key)
-        target = self.root / category / f"{safe_key}.json"
+        try:
+            target = self._category_dir(category) / f"{safe_key}.json"
+            if target.is_symlink():
+                raise ValueError("Symbolic links are not supported")
+        except ValueError as exc:
+            return WeaponResult(weapon=self.name, success=False, output="", error=str(exc))
         if target.exists():
             target.unlink()
             return WeaponResult(weapon=self.name, success=True, output=f"Deleted: {category}/{safe_key}.json")

@@ -95,8 +95,31 @@ async def run(
             }
 
         tokens_used += resp.get("usage", {}).get("total_tokens", 0)
-        choice = resp["choices"][0]
-        message = choice["message"]
+        try:
+            choice = resp["choices"][0]
+            message = choice["message"]
+            if choice.get("finish_reason") == "length":
+                raise ValueError("Model response was truncated; no tools executed")
+            parsed_calls = []
+            ids = set()
+            calls = message.get("tool_calls") or []
+            if calls and choice.get("finish_reason") not in {"stop", "tool_calls"}:
+                raise ValueError("Incomplete tool response")
+            if len(calls) > 16:
+                raise ValueError("Too many tool calls")
+            for tc in calls:
+                id_ = tc["id"]
+                if not isinstance(id_, str) or not id_ or id_ in ids:
+                    raise ValueError("Missing or duplicate tool call ID")
+                ids.add(id_)
+                fn = tc["function"]
+                name = fn["name"]
+                args = json.loads(fn["arguments"])
+                clawcode.validate_tool_call(name, args)
+                parsed_calls.append((id_, name, args))
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            return {"files_written": files_written, "tokens": tokens_used,
+                    "tool_outputs": tool_outputs, "error": f"Invalid model response: {exc}"}
         messages.append(message)
 
         # No tool calls → model is done writing
@@ -107,19 +130,9 @@ async def run(
 
         # Dispatch each tool call
         tool_results = []
-        for tc in tool_calls:
-            fn   = tc["function"]
-            name = fn["name"]
-            try:
-                args = json.loads(fn.get("arguments", "{}"))
-            except json.JSONDecodeError:
-                args = {}
-
+        for id_, name, args in parsed_calls:
             # Async tools (bash) vs sync tools (file ops)
-            if name == "bash_exec":
-                result = await clawcode.dispatch_tool_call_async(name, args)
-            else:
-                result = clawcode.dispatch_tool_call(name, args)
+            result = await clawcode.dispatch_tool_call_async(name, args)
 
             if result.artifacts:
                 files_written.extend(result.artifacts)
@@ -134,10 +147,10 @@ async def run(
 
             tool_results.append({
                 "role":        "tool",
-                "tool_call_id": tc["id"],
+                "tool_call_id": id_,
                 "content":     (
                     f"<tool_result name='{name}' success='{result.success}'>"
-                    f"{str(result.output)[:2000]}"
+                    f"{str(result.output or result.error)[:2000]}"
                     f"</tool_result>"
                 ),
             })
@@ -148,7 +161,7 @@ async def run(
         "files_written": list(set(files_written)),
         "tokens":        tokens_used,
         "tool_outputs":  tool_outputs,
-        "error":         None,
+        "error":         "Tool iteration limit reached" if iteration == MAX_TOOL_ITERATIONS - 1 and tool_calls else None,
     }
 
 

@@ -10,6 +10,9 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.config import settings
+from app.routers.workspace_paths import (
+    resolve_workspace, resolve_file, workspace_files, open_file, read_preview, workspace_zip,
+)
 
 router = APIRouter(prefix="/artifacts", tags=["artifacts"])
 
@@ -22,19 +25,11 @@ TEXT_EXTENSIONS = {
 
 
 def _resolve_workspace(task_id: str) -> Path:
-    ws = settings.workspace_base / task_id
-    if not ws.exists():
-        raise HTTPException(404, f"Workspace not found for task: {task_id}")
-    return ws
+    return resolve_workspace(settings.workspace_base, task_id)
 
 
 def _safe_resolve(workspace: Path, file_path: str) -> Path:
-    target = (workspace / file_path).resolve()
-    if not str(target).startswith(str(workspace.resolve())):
-        raise HTTPException(403, "Path traversal blocked")
-    if not target.exists():
-        raise HTTPException(404, f"File not found: {file_path}")
-    return target
+    return resolve_file(workspace, file_path)
 
 
 @router.get("/{task_id}")
@@ -42,8 +37,8 @@ async def list_artifacts(task_id: str):
     """List all files in a task workspace."""
     workspace = _resolve_workspace(task_id)
     files = []
-    for path in workspace.rglob("*"):
-        if path.is_file() and "__pycache__" not in str(path):
+    for path in workspace_files(workspace):
+        if path.is_file():
             rel = str(path.relative_to(workspace))
             stat = path.stat()
             files.append({
@@ -64,7 +59,7 @@ async def preview_file(task_id: str, file_path: str):
     if target.suffix not in TEXT_EXTENSIONS:
         raise HTTPException(415, f"Preview not supported for {target.suffix} files")
 
-    content = target.read_text(encoding="utf-8", errors="replace")
+    content = read_preview(workspace, file_path)
     return {
         "task_id":   task_id,
         "path":      file_path,
@@ -83,11 +78,15 @@ async def download_file(task_id: str, file_path: str):
     media_type, _ = mimetypes.guess_type(str(target))
     media_type = media_type or "application/octet-stream"
 
-    return FileResponse(
-        path=str(target),
-        filename=target.name,
-        media_type=media_type,
-    )
+    def chunks():
+        with open_file(workspace, file_path) as file:
+            while chunk := file.read(65536):
+                yield chunk
+
+    from urllib.parse import quote
+    return StreamingResponse(chunks(), media_type=media_type, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(target.name, safe='')}"
+    })
 
 
 @router.get("/{task_id}/zip")
@@ -95,13 +94,7 @@ async def download_workspace_zip(task_id: str):
     """Download the entire workspace as a ZIP archive."""
     workspace = _resolve_workspace(task_id)
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in workspace.rglob("*"):
-            if path.is_file() and "__pycache__" not in str(path):
-                arcname = str(path.relative_to(workspace))
-                zf.write(path, arcname)
-    buf.seek(0)
+    buf = workspace_zip(workspace)
 
     return StreamingResponse(
         buf,
@@ -117,6 +110,8 @@ async def delete_file(task_id: str, file_path: str):
     """Delete a specific file from the workspace."""
     workspace = _resolve_workspace(task_id)
     target = _safe_resolve(workspace, file_path)
+    if target != workspace / file_path:
+        raise HTTPException(403, "Cannot delete through a symbolic link or indirect path")
     target.unlink()
     return {"deleted": file_path}
 
@@ -126,8 +121,7 @@ async def clear_workspace(task_id: str):
     """Delete all files in the workspace (keeps the directory)."""
     workspace = _resolve_workspace(task_id)
     count = 0
-    for path in workspace.rglob("*"):
-        if path.is_file():
-            path.unlink()
-            count += 1
+    for path in workspace_files(workspace):
+        path.unlink()
+        count += 1
     return {"task_id": task_id, "files_deleted": count}

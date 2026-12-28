@@ -1,0 +1,4 @@
+{
+  "prompt": "average() in stats.py crashes on an empty list. Make it return 0 for an empty list.",
+  "check": "python3 -c \"from stats import average as a; assert a([])==0 and a([2,4])==3\""
+}

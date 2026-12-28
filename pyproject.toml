@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "knights-agent"
+version = "0.2.0"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[project.scripts]
+knights = "app.harness.cli:main"
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"app.builtin_skills" = ["**/*.md", "**/LICENSE"]
+"app.harness" = ["agents/*.md"]

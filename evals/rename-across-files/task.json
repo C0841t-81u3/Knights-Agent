@@ -1,0 +1,4 @@
+{
+  "prompt": "Rename the function fetch to load_user everywhere in this project.",
+  "check": "python3 -c \"import main, users; assert main.run()=='user 7' and hasattr(users,'load_user') and not hasattr(users,'fetch')\""
+}

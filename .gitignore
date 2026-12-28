@@ -21,6 +21,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+**/target/
 
 # IDE and editor state
 .idea/
@@ -40,3 +41,7 @@ tmp/
 
 # Nested external repos and vendored checkouts
 weapons_repo/
+
+# Interactive terminal sessions (may contain private project data)
+.knights/sessions/
+.knights/memory.md

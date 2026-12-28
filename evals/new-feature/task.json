@@ -1,0 +1,4 @@
+{
+  "prompt": "Add slugify(text) to text.py: lowercase, words joined by single hyphens, punctuation removed.",
+  "check": "python3 -c \"from text import slugify as s; assert s('  Hello,  World! ')=='hello-world' and s('A -- b')=='a-b' and s('')==''\""
+}

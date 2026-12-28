@@ -105,6 +105,10 @@ async def run_loop(
             clawcode=clawcode,
             client=client,
         )
+        if not exec_result.success or code_result.get("error"):
+            eval_result.passed = False
+            if hasattr(eval_result, "issues"):
+                eval_result.issues.append("Code generation or execution failed.")
         state.last_eval = eval_result
         state.passed = eval_result.passed
         state.token_total += eval_result.tokens

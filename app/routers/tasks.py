@@ -6,27 +6,54 @@ import json
 import uuid
 import zipfile
 import io
+from collections import deque
 from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlmodel import Session, select
 from sse_starlette.sse import EventSourceResponse
 
 from app.db.models import Task, EventLog, get_session, engine
 from app.config import settings
+from app.routers.workspace_paths import resolve_workspace, resolve_file, read_preview, workspace_zip
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 # Per-task in-memory event queues
-_event_queues: dict[str, asyncio.Queue] = {}
+_event_queues = {}
+_approval_sessions = {}
+
+
+class EventHub:
+    """Bounded replay and independent queues for SSE subscribers."""
+    def __init__(self):
+        self.history = deque(maxlen=1000)
+        self.subscribers = set()
+
+    def put_nowait(self, event):
+        self.history.append(event)
+        for queue in self.subscribers:
+            if queue.full():
+                queue.get_nowait()
+            queue.put_nowait(event)
+
+    async def put(self, event):
+        self.put_nowait(event)
+
+    def subscribe(self):
+        queue = asyncio.Queue(maxsize=1000)
+        for event in self.history:
+            queue.put_nowait(event)
+        self.subscribers.add(queue)
+        return queue
 
 
 class TaskRequest(BaseModel):
     prompt: str
-    max_rounds: Optional[int] = None
+    max_rounds: Optional[int] = Field(default=None, ge=1, le=50)
 
     @field_validator("prompt")
     @classmethod
@@ -38,12 +65,14 @@ class TaskRequest(BaseModel):
             raise ValueError("Prompt too long (max 8000 characters)")
         # Strip null bytes and control chars (except newlines/tabs)
         v = "".join(c for c in v if c >= " " or c in "\n\t")
-        return v
+        if not v.strip():
+            raise ValueError("Prompt cannot be empty")
+        return v.strip()
 
 
-def _get_queue(task_id: str) -> asyncio.Queue:
+def _get_queue(task_id: str) -> EventHub:
     if task_id not in _event_queues:
-        _event_queues[task_id] = asyncio.Queue(maxsize=1000)
+        _event_queues[task_id] = EventHub()
     return _event_queues[task_id]
 
 
@@ -55,7 +84,10 @@ async def _run_agent(task_id: str, prompt: str, max_rounds: Optional[int]):
 
     queue = _get_queue(task_id)
     client = OpenRouterClient()
-    orchestrator = MetaOrchestrator(client)
+    from app.weapons.approvals import ApprovalSession, WebApprovals
+    broker = WebApprovals(asyncio.get_running_loop(), queue)
+    _approval_sessions[task_id] = broker
+    orchestrator = MetaOrchestrator(client, approvals=ApprovalSession(broker.prompt))
 
     # Mark as running
     with DBSession(engine) as db:
@@ -72,7 +104,7 @@ async def _run_agent(task_id: str, prompt: str, max_rounds: Optional[int]):
     tokens = 0
 
     try:
-        async for event in orchestrator.run(task=prompt, task_id=task_id):
+        async for event in orchestrator.run(task=prompt, task_id=task_id, max_rounds=max_rounds):
             # Push to SSE queue
             await queue.put(event)
 
@@ -141,11 +173,11 @@ async def _run_agent(task_id: str, prompt: str, max_rounds: Optional[int]):
                 db.add(task)
                 db.commit()
 
+        _approval_sessions.pop(task_id, None)
         await client.close()
         await queue.put({"type": "stream_end"})
         # Clean up queue after a delay
-        await asyncio.sleep(300)
-        _event_queues.pop(task_id, None)
+        asyncio.get_running_loop().call_later(300, _event_queues.pop, task_id, None)
 
 
 @router.post("")
@@ -158,26 +190,44 @@ async def create_task(
     task = Task(task_id=task_id, prompt=req.prompt, status="queued")
     db.add(task)
     db.commit()
+    _get_queue(task_id)
 
     background_tasks.add_task(_run_agent, task_id, req.prompt, req.max_rounds)
     return {"task_id": task_id, "status": "queued"}
 
 
+class ApprovalResponse(BaseModel):
+    answer: str
+
+
+@router.post("/{task_id}/approvals/{request_id}")
+async def respond_to_approval(task_id: str, request_id: str, response: ApprovalResponse):
+    broker = _approval_sessions.get(task_id)
+    if not broker or not broker.respond(request_id, response.answer):
+        raise HTTPException(404, "Approval request not found or answer invalid")
+    return {"ok": True}
+
+
 @router.get("/{task_id}/stream")
 async def stream_task(task_id: str):
     """SSE endpoint — streams all orchestration events in real time."""
-    queue = _get_queue(task_id)
+    hub = _event_queues.get(task_id)
+    if hub is None:
+        raise HTTPException(404, "Task stream not found")
 
     async def generator():
-        while True:
-            try:
-                event = await asyncio.wait_for(queue.get(), timeout=45.0)
-                yield {"data": json.dumps(event, default=str)}
-                if event.get("type") == "stream_end":
-                    break
-            except asyncio.TimeoutError:
-                # Keep-alive heartbeat
-                yield {"data": json.dumps({"type": "heartbeat"})}
+        queue = hub.subscribe()
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=45.0)
+                    yield {"data": json.dumps(event, default=str)}
+                    if event.get("type") == "stream_end":
+                        break
+                except asyncio.TimeoutError:
+                    yield {"data": json.dumps({"type": "heartbeat"})}
+        finally:
+            hub.subscribers.discard(queue)
 
     return EventSourceResponse(generator())
 
@@ -226,16 +276,8 @@ async def get_task(task_id: str, db: Session = Depends(get_session)):
 @router.get("/{task_id}/download")
 async def download_workspace(task_id: str):
     """Download the full workspace as a ZIP archive."""
-    workspace = settings.workspace_base / task_id
-    if not workspace.exists():
-        raise HTTPException(404, "Workspace not found")
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in workspace.rglob("*"):
-            if path.is_file() and "__pycache__" not in str(path):
-                zf.write(path, path.relative_to(workspace))
-    buf.seek(0)
+    workspace = resolve_workspace(settings.workspace_base, task_id)
+    buf = workspace_zip(workspace)
 
     return StreamingResponse(
         buf,
@@ -247,15 +289,9 @@ async def download_workspace(task_id: str):
 @router.get("/{task_id}/files/{file_path:path}")
 async def get_file(task_id: str, file_path: str):
     """Preview a specific workspace file."""
-    workspace = settings.workspace_base / task_id
-    target = (workspace / file_path).resolve()
-
-    if not str(target).startswith(str(workspace.resolve())):
-        raise HTTPException(403, "Path traversal blocked")
-    if not target.exists():
-        raise HTTPException(404, f"File not found: {file_path}")
-
-    content = target.read_text(encoding="utf-8", errors="replace")
+    workspace = resolve_workspace(settings.workspace_base, task_id)
+    target = resolve_file(workspace, file_path)
+    content = read_preview(workspace, file_path)
     return {
         "path":    file_path,
         "content": content,

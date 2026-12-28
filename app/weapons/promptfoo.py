@@ -1,4 +1,6 @@
 import subprocess
+import asyncio
+import shutil
 import json
 import tempfile
 from pathlib import Path
@@ -7,6 +9,7 @@ import yaml
 from app.weapons.base import WeaponAdapter, WeaponResult
 from app.llm.client import OpenRouterClient
 from app.llm.router import model_for_step
+from app.weapons.approvals import ApprovalSession
 
 
 EVAL_SYSTEM = """You are a strict quality evaluator for AI-generated code and artifacts.
@@ -27,15 +30,24 @@ class PromptFooAdapter(WeaponAdapter):
     description = "Automated eval, red-teaming, and quality scoring for generated artifacts"
     capabilities = ["eval", "testing", "quality", "security", "regression"]
 
-    def __init__(self, config: dict, client: OpenRouterClient):
+    def __init__(self, config: dict, client: OpenRouterClient, approvals=None):
         super().__init__(config)
         self.client = client
+        self.approvals = approvals if approvals is not None else ApprovalSession()
 
     async def execute(self, task: str, context: dict) -> WeaponResult:
         mode = context.get("mode", "llm_eval")
 
-        if mode == "cli" and self._has_promptfoo():
-            return await self._cli_eval(task, context)
+        if mode == "cli":
+            executable = shutil.which("promptfoo")
+            if not executable:
+                return WeaponResult(weapon=self.name, success=False, output="",
+                                    error="Install promptfoo explicitly before using CLI evaluation")
+            approved = await self.approvals.allow_async("evaluation command", f"{executable} eval for {task!r}")
+            if not approved:
+                return WeaponResult(weapon=self.name, success=False, output="",
+                                    error="Evaluation command denied")
+            return await asyncio.to_thread(self._cli_eval, task, context, executable)
         return await self._llm_eval(task, context)
 
     async def _llm_eval(self, task: str, context: dict) -> WeaponResult:
@@ -83,7 +95,7 @@ Known issues hint: {issues_hint}"""
                 error=str(e),
             )
 
-    async def _cli_eval(self, task: str, context: dict) -> WeaponResult:
+    def _cli_eval(self, task: str, context: dict, executable: str) -> WeaponResult:
         """CLI-based evaluation using the promptfoo npm package."""
         config = {
             "prompts": [context.get("prompt", task)],
@@ -93,12 +105,12 @@ Known issues hint: {issues_hint}"""
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".yaml", delete=False
         ) as f:
-            yaml.dump(config, f)
+            yaml.safe_dump(config, f)
             config_path = f.name
 
         try:
             result = subprocess.run(
-                ["npx", "promptfoo", "eval", "--config", config_path,
+                [executable, "eval", "--config", config_path,
                  "--output", "json", "--no-cache"],
                 capture_output=True, text=True, timeout=120,
             )
@@ -115,14 +127,3 @@ Known issues hint: {issues_hint}"""
             )
         finally:
             Path(config_path).unlink(missing_ok=True)
-
-    @staticmethod
-    def _has_promptfoo() -> bool:
-        try:
-            r = subprocess.run(
-                ["npx", "promptfoo", "--version"],
-                capture_output=True, timeout=5,
-            )
-            return r.returncode == 0
-        except Exception:
-            return False
