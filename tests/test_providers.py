@@ -54,6 +54,37 @@ def test_each_adapter_lists_models(provider, base_url, expected_path, auth_heade
         assert seen[0].headers["anthropic-version"] == "2026-10-21"
 
 
+def test_anthropic_requests_enable_automatic_prompt_caching():
+    bodies = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        return httpx.Response(200, json={
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+            "stop_reason": "end_turn",
+        })
+
+    async def run():
+        adapter = AnthropicMessagesAdapter(
+            Config(provider="anthropic_messages", base_url="https://api.anthropic.com/v1/messages"),
+            transport=httpx.MockTransport(handler), delay=0)
+        try:
+            await adapter.complete("claude-model", [
+                {"role": "system", "content": "Stable agent instructions."},
+                {"role": "user", "content": "First turn."},
+                {"role": "assistant", "content": "First answer."},
+                {"role": "user", "content": "Follow-up."},
+            ])
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+    assert len(bodies) == 1
+    assert bodies[0]["cache_control"] == {"type": "ephemeral"}
+
+
 @pytest.mark.parametrize("provider,base_url,cursor_param", [
     ("openai_responses", "https://api.openai.com/v1/responses", "after"),
     ("anthropic_messages", "https://api.anthropic.com/v1/messages", "after_id"),

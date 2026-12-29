@@ -25,7 +25,7 @@ HELP = """/help                 this list
 /clear                start a new session
 /sessions  /resume [id]   saved sessions
 knights setup          configure a provider and model
-knights config ...     JSON provider commands: add, test, list, models, remove
+knights config ...     JSON provider commands: add, test, list, use, models, remove
 knights models         list models for the active provider
 /skills  /agents  /cost  /todos  /exit
 /<skill> [request]    run a skill; /<command> [args] runs .knights/commands/<command>.md"""

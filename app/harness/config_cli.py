@@ -54,6 +54,8 @@ def _parser() -> argparse.ArgumentParser:
     listing.add_argument("--id")
     remove = commands.add_parser("remove", add_help=False)
     remove.add_argument("--id", required=True)
+    use = commands.add_parser("use", add_help=False)
+    use.add_argument("--id", required=True)
     models = commands.add_parser("models", add_help=False)
     models.add_argument("--id")
     models.add_argument("--provider", choices=tuple(sorted(PROVIDER_KINDS)))
@@ -120,7 +122,7 @@ def run_config_command(argv: list[str], *, home: Path, stdin: TextIO | None = No
     try:
         args = _parser().parse_args(argv)
         if args.command == "help":
-            _emit(stdout, {"ok": True, "commands": ["add", "test", "list", "remove", "models"]})
+            _emit(stdout, {"ok": True, "commands": ["add", "test", "list", "use", "remove", "models"]})
             return 0
         if args.command == "add":
             store = ProviderStore(home, keyring_module=keyring_module)
@@ -146,6 +148,12 @@ def run_config_command(argv: list[str], *, home: Path, stdin: TextIO | None = No
             removed = store.remove(args.id)
             _emit(stdout, {"ok": removed, "command": "remove", "removed": removed})
             return 0 if removed else 1
+        if args.command == "use":
+            store = ProviderStore(home, keyring_module=keyring_module)
+            provider = store.activate(args.id)
+            _emit(stdout, {"ok": True, "command": "use", "active": args.id,
+                           "provider": provider})
+            return 0
         if args.command == "models":
             if args.id:
                 if args.provider or args.base_url:
@@ -170,7 +178,7 @@ def run_config_command(argv: list[str], *, home: Path, stdin: TextIO | None = No
             return 0
         raise ProviderStoreError("Unsupported config command.")
     except SystemExit:
-        _emit(stdout, {"ok": True, "commands": ["add", "test", "list", "remove", "models"]})
+        _emit(stdout, {"ok": True, "commands": ["add", "test", "list", "use", "remove", "models"]})
         return 0
     except (ProviderStoreError, ProviderError, ValueError, OSError) as exc:
         _emit(stdout, {"ok": False, "error": redact_secret(str(exc), api_key)})

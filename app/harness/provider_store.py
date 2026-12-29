@@ -239,6 +239,23 @@ class ProviderStore:
         public["base_url"] = redact_secret(normalize_base_url(metadata["base_url"]), api_key)
         return public
 
+    def activate(self, provider_id: str) -> dict:
+        """Make a saved provider active without changing its key or endpoint."""
+        provider_id = validate_provider_id(provider_id)
+        public = self.get_provider(provider_id)
+        data = _read_settings(self.home)
+        providers = data.get("providers", {})
+        metadata = providers.get(provider_id) if isinstance(providers, dict) else None
+        if not isinstance(metadata, dict):
+            raise ProviderStoreError("Provider was not found.")
+        self.get_key(provider_id, metadata["base_url"])
+        data["active_provider"] = provider_id
+        data["provider"] = metadata["provider"]
+        data["base_url"] = metadata["base_url"]
+        data["model"] = metadata["model"]
+        _write_settings(self.home, data)
+        return {"id": provider_id, **public}
+
     def remove(self, provider_id: str) -> bool:
         provider_id = validate_provider_id(provider_id)
         data = _read_settings(self.home)

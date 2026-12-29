@@ -17,8 +17,8 @@ cd ~/your-project && knights
 
 `knights setup` lets you choose OpenAI Responses, Anthropic Messages, or an OpenAI-compatible
 endpoint such as Google Gemini, OpenRouter, Ollama, or a custom gateway. Keys are stored in the
-OS keychain and bound to the configured endpoint. `knights config add`, `test`, `list`, `models`,
-and `remove` provide JSON output. The add command reads its key from stdin. Run `knights models`
+OS keychain and bound to the configured endpoint. `knights config add`, `test`, `list`, `use`,
+`models`, and `remove` provide JSON output. The add command reads its key from stdin. Run `knights models`
 to list models for the active provider.
 
 | Feature | How to use it |
@@ -119,6 +119,7 @@ Configure a provider once with `knights setup`. For machine-readable management,
 knights config add --id work --provider openai_compatible --base-url https://gateway.example/v1/chat/completions --model provider/model
 knights config test --id work
 knights config list
+knights config use --id work
 knights config models --id work
 knights config remove --id work
 ```

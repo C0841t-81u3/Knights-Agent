@@ -540,6 +540,9 @@ class AnthropicMessagesAdapter(ProviderAdapter):
         system, turns = self._messages(messages)
         payload = {**getattr(self.config, "extra_body", {}), "model": model,
                    "max_tokens": self.config.max_tokens, "messages": turns}
+        # Anthropic's automatic breakpoint follows the stable prefix as the
+        # conversation grows, caching tools, system instructions, and history.
+        payload.setdefault("cache_control", {"type": "ephemeral"})
         if system:
             payload["system"] = system
         if tools:

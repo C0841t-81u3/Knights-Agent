@@ -329,6 +329,8 @@ def invoke(argv, *, home, keyring, stdin="", provider=None, provider_factory=Non
 
 def test_config_commands_are_json_and_add_reads_key_only_from_stdin(tmp_path):
     keyring = MemoryKeyring()
+    code, result, _ = invoke(["help"], home=tmp_path, keyring=keyring)
+    assert code == 0 and "use" in result["commands"]
     options = ["--id", "custom", "--provider", "openai_compatible", "--base-url",
                "https://gateway.example/v1/chat/completions", "--model", "model-x"]
     code, result, raw = invoke(["add", *options], home=tmp_path, keyring=keyring,
@@ -541,6 +543,42 @@ def test_docker_compose_does_not_read_key_from_project_dotenv():
     assert "env_file:" not in compose
     readme = Path(__file__).resolve().parents[1].joinpath("README.md").read_text(encoding="utf-8")
     assert "COMPOSE_DISABLE_ENV_FILE=1 docker compose run" in readme
+
+
+def test_docker_build_context_excludes_secrets_and_runtime_data():
+    dockerignore = Path(__file__).resolve().parents[1].joinpath(".dockerignore")
+    patterns = set(dockerignore.read_text(encoding="utf-8").splitlines())
+    assert ".env" in patterns
+    assert ".env.*" in patterns
+    assert ".git" in patterns
+    assert "target/" in patterns
+    assert "**/target/" in patterns
+    assert "knights_agent.db*" in patterns
+    assert "memory/" in patterns
+    assert "workspaces/" in patterns
+
+
+def test_saved_provider_can_be_switched_and_deleted(tmp_path):
+    keyring = MemoryKeyring()
+    first = ["add", "--id", "first", "--provider", "openai_compatible", "--base-url",
+             "https://first.example/v1/chat/completions", "--model", "first-model"]
+    second = ["add", "--id", "second", "--provider", "openai_compatible", "--base-url",
+              "https://second.example/v1/chat/completions", "--model", "second-model"]
+    assert invoke(first, home=tmp_path, keyring=keyring, stdin="first-key\n")[0] == 0
+    assert invoke(second, home=tmp_path, keyring=keyring, stdin="second-key\n")[0] == 0
+
+    code, result, _ = invoke(["use", "--id", "first"], home=tmp_path, keyring=keyring)
+    assert code == 0 and result["ok"] is True and result["active"] == "first"
+    code, result, _ = invoke(["list"], home=tmp_path, keyring=keyring)
+    assert code == 0 and result["active"] == "first"
+    assert [provider["id"] for provider in result["providers"]] == ["first", "second"]
+
+    code, result, _ = invoke(["remove", "--id", "first"], home=tmp_path, keyring=keyring)
+    assert code == 0 and result["removed"] is True
+    code, result, _ = invoke(["list"], home=tmp_path, keyring=keyring)
+    assert code == 0 and result["active"] == "second"
+    assert [provider["id"] for provider in result["providers"]] == ["second"]
+    assert keyring.get_password(SERVICE_NAME, "first") is None
 
 
 def test_module_cli_returns_json_and_nonzero_for_invalid_config_arguments(tmp_path):

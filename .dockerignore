@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+!.env.sample
+.git
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+target/
+**/target/
+knights_agent.db*
+memory/
+workspaces/
