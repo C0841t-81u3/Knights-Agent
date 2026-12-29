@@ -39,6 +39,7 @@ Your settings live in `~/.knights/settings.json` (every key is optional):
 ```json
 {
   "model": "qwen/qwen3-coder",
+  "use_project_venv": false,
   "permissions": {"allow": ["run_command(pytest*)"], "deny": ["run_command(rm -rf*)"]},
   "hooks": {"post_tool": [{"match": "edit_file|write_file", "command": "ruff check ."}]},
   "mcp_servers": {"name": {"command": "your-mcp-server", "args": []}}
@@ -48,6 +49,8 @@ Your settings live in `~/.knights/settings.json` (every key is optional):
 `provider` selects `openai_responses`, `anthropic_messages`, or `openai_compatible`.
 `base_url` accepts the selected API endpoint URL. For compatible chat, the endpoint must support
 streaming and function tools.
+Set `use_project_venv` to `true` to put the project's `.venv/bin` first on command PATH;
+command approvals show this when it is active. This setting is read only from your user settings.
 A project's `.knights/settings.json` can only add deny rules.
 
 **This is not a sandbox.** An approved command runs with your user's access. Deny rules

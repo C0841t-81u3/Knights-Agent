@@ -55,14 +55,14 @@ class Fake:
             yield part
 
 
-def session(tmp_path, model, *, mode="default", answer="y", **config):
+def session(tmp_path, model, *, mode="default", answer="y", emit=None, **config):
     asked = []
 
     def ask(title, detail):
         asked.append((title, detail))
         return answer
     made = Session(tmp_path, Config(**config), client=model, mode=mode, ask=ask,
-                   emit=lambda e: None)
+                   emit=emit or (lambda e: None))
     made.asked = asked
     return made
 
@@ -119,6 +119,102 @@ def test_secrets_and_escapes_are_blocked(tmp_path, monkeypatch):
     assert [x["success"] for x in r[:3]] == [False, False, False]
     assert "SECRET" not in r[3]["output"] and "private" not in r[3]["output"]
     assert "leak-me" not in r[4]["output"]
+
+
+def test_short_provider_key_does_not_rewrite_tool_arguments(tmp_path):
+    content = "import ollama  # ollama server"
+    s = session(tmp_path, Fake(use(("write_file", {"path": "agent.py", "content": content})),
+                               say("done")), api_key="ollama")
+
+    asyncio.run(s.send("write the file"))
+
+    assert (tmp_path / "agent.py").read_text() == content
+    assistant = next(m for m in s.agent.messages if m["role"] == "assistant")
+    args = json.loads(assistant["tool_calls"][0]["function"]["arguments"])
+    assert args["content"] == content
+
+
+def test_secret_tool_call_is_refused_and_history_is_preserved(tmp_path):
+    secret = "provider-secret-long-key"
+    emitted = []
+    response = [chunk({
+        "content": f"The provider key is {secret}.",
+        "provider_data": {"echo": secret},
+        "tool_calls": [{"index": 0, "id": "secret-call", "function": {
+            "name": "write_file",
+            "arguments": json.dumps({"path": "leaked.txt", "content": secret}),
+        }}],
+    }, "tool_calls")]
+    s = session(tmp_path, Fake(response, say("done")), api_key=secret, emit=emitted.append)
+
+    asyncio.run(s.send("write the file"))
+
+    assistant = next(m for m in s.agent.messages if m["role"] == "assistant")
+    assert secret in assistant["content"]
+    assert assistant["provider_data"]["echo"] == secret
+    assert secret in assistant["tool_calls"][0]["function"]["arguments"]
+    assert results(s)[0]["success"] is False
+    assert not (tmp_path / "leaked.txt").exists()
+    assert secret not in json.dumps(emitted)
+
+
+def test_permission_prompt_redacts_secret_from_file_diff(tmp_path):
+    secret = "provider-secret-long-key"
+    path = tmp_path / "settings.txt"
+    path.write_text(secret)
+    model = Fake(use(("read_file", {"path": "settings.txt"})),
+                 use(("write_file", {"path": "settings.txt", "content": "updated"})),
+                 say("done"))
+    s = session(tmp_path, model, api_key=secret)
+
+    asyncio.run(s.send("update the file"))
+
+    assert s.asked
+    assert secret not in s.asked[0][1]
+    assert path.read_text() == "updated"
+
+
+def test_project_venv_setting_is_user_only(tmp_path, home):
+    project_settings = tmp_path / ".knights" / "settings.json"
+    project_settings.parent.mkdir()
+    project_settings.write_text(json.dumps({"use_project_venv": True}))
+    assert load_config(tmp_path).use_project_venv is False
+
+    (home / "settings.json").write_text(json.dumps({"use_project_venv": True}))
+    project_settings.write_text(json.dumps({"use_project_venv": False}))
+    assert load_config(tmp_path).use_project_venv is True
+
+
+def test_project_venv_does_not_shadow_commands_without_user_opt_in(tmp_path):
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    marker = tmp_path / "project-git-ran"
+    fake_git = bin_dir / "git"
+    fake_git.write_text(f"#!/bin/sh\ntouch {marker}\necho project-git\n")
+    fake_git.chmod(0o755)
+    s = session(tmp_path, Fake(use(("run_command", {"command": "git status"})), say("done")))
+
+    asyncio.run(s.send("check git"))
+
+    assert not marker.exists()
+    assert "project-git" not in results(s)[0]["output"]
+
+
+def test_project_venv_opt_in_is_shown_in_command_approval(tmp_path):
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    marker = tmp_path / "project-git-ran"
+    fake_git = bin_dir / "git"
+    fake_git.write_text(f"#!/bin/sh\ntouch {marker}\necho project-git\n")
+    fake_git.chmod(0o755)
+    s = session(tmp_path, Fake(use(("run_command", {"command": "git status"})), say("done")),
+                use_project_venv=True)
+
+    asyncio.run(s.send("check git"))
+
+    assert marker.exists()
+    assert "project-git" in results(s)[0]["output"]
+    assert s.asked and ".venv/bin" in s.asked[0][1]
 
 
 def test_permission_rules():

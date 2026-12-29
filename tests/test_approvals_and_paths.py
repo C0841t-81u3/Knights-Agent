@@ -1,4 +1,5 @@
 import asyncio
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -124,6 +125,25 @@ async def test_direct_pip_install_is_rejected(tmp_path):
     result = await adapter._bash_exec("python -m pip install example-package")
     assert not result.success
     assert "workspace venv" in result.error
+
+
+@pytest.mark.asyncio
+async def test_direct_pip_install_needs_project_venv_first_on_path(tmp_path):
+    adapter = adapter_at(tmp_path, lambda *_: "a")
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_pip = venv_bin / "pip"
+    fake_pip.write_text("#!/bin/sh\nexit 0\n")
+    fake_pip.chmod(0o755)
+
+    result = await adapter._bash_exec("pip install example-package",
+                                      env={"PATH": f"/usr/bin{os.pathsep}{venv_bin}"})
+    assert not result.success
+    assert "first on PATH" in result.error
+
+    result = await adapter._bash_exec("pip install example-package",
+                                      env={"PATH": f"{venv_bin}{os.pathsep}/usr/bin"})
+    assert result.success
 
 
 @pytest.mark.asyncio

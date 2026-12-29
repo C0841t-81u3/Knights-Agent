@@ -328,12 +328,16 @@ class ClawCodeAdapter(WeaponAdapter):
         if not self.workspace:
             return WeaponResult(weapon=self.name, success=False, output="", error="No workspace set")
 
-        # Installs are only allowed into a project venv that is first on PATH.
-        has_venv = env is not None and (self.workspace / ".venv" / "bin" / "pip").exists()
+        # Installs are only allowed when the workspace venv is explicitly first on PATH.
+        venv_bin = (self.workspace / ".venv" / "bin").resolve()
+        path_entries = (env or {}).get("PATH", "").split(os.pathsep)
+        has_venv = (bool(path_entries and path_entries[0])
+                    and Path(path_entries[0]).resolve() == venv_bin
+                    and (venv_bin / "pip").exists())
         if action != "dependency install" and not has_venv and re.search(r"\bpip(?:\d+(?:\.\d+)*)?\s+install\b", command):
             return WeaponResult(
                 weapon=self.name, success=False, output="",
-                error=("Create a .venv in the project before installing." if env is not None
+                error=("Put the project .venv/bin first on PATH before installing." if env is not None
                        else "Declare dependencies in the plan for workspace venv installation."),
                 metadata={"exit_code": -1},
             )
@@ -361,7 +365,7 @@ class ClawCodeAdapter(WeaponAdapter):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=env if env is not None else {
-                    "PATH": os.pathsep.join((str(self.workspace.resolve() / ".venv" / "bin"), str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin")),
+                    "PATH": os.pathsep.join((str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin")),
                     "HOME": str(self.workspace),
                     "PYTHONPATH": str(self.workspace),
                     "PYTHONDONTWRITEBYTECODE": "1",

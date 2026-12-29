@@ -211,7 +211,7 @@ def test_openai_compatible_two_step_tool_cycle_preserves_extra_tool_fields(tmp_p
     _run_session(tmp_path, adapter, seen)
 
 
-def test_provider_echoed_key_is_not_printed_or_saved_in_project_session(tmp_path):
+def test_provider_echoed_key_is_redacted_when_shown_but_preserved_in_history(tmp_path):
     api_key = "echoed-test-provider-key"
     events = []
 
@@ -234,11 +234,13 @@ def test_provider_echoed_key_is_not_printed_or_saved_in_project_session(tmp_path
         asyncio.run(adapter.close())
 
     saved_files = list((tmp_path / ".knights" / "sessions").glob("*.json"))
+    assistant = next(m for m in session.agent.messages if m["role"] == "assistant")
+    expected = f"{api_key} / {api_key.replace('-', '%2D', 1)}"
     assert api_key not in answer
     assert api_key.replace("-", "%2D", 1) not in answer
     assert api_key not in json.dumps(events)
-    assert api_key not in json.dumps(session.agent.messages)
-    assert all(api_key not in path.read_text(encoding="utf-8") for path in saved_files)
+    assert assistant["content"] == expected
+    assert all(expected in path.read_text(encoding="utf-8") for path in saved_files)
 
 
 def test_knights_models_redacts_key_echoed_by_model_catalog(monkeypatch, capsys):

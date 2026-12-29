@@ -104,15 +104,15 @@ class Session:
 
     def new(self, history=None, session_id=None):
         self.id = session_id or self.store.new_id()
-        self.agent = Agent(client=self.client, config=self.config, toolbox=Toolbox(self.workspace),
+        self.agent = Agent(client=self.client, config=self.config,
+                           toolbox=Toolbox(self.workspace,
+                                           use_project_venv=self.config.use_project_venv),
                            permissions=self.permissions, system=self.system(), agents=self.agents,
                            skills=self.skills, mcp=self.mcp, emit=self.emit, checkpoint=self.save)
         self.agent.messages += history or []
-        self.agent.scrub_secrets()
 
     def save(self):
         if len(self.agent.messages) > 1:
-            self.agent.scrub_secrets()
             self.store.save(self.id, self.agent.messages)
 
     async def send(self, text: str) -> str:

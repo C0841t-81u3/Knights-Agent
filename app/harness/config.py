@@ -30,6 +30,7 @@ class Config:
     context_threshold: int = 80000
     token_budget: int = 3_000_000
     max_steps: int = 60
+    use_project_venv: bool = False
     allow: list = field(default_factory=list)
     deny: list = field(default_factory=list)
     hooks: dict = field(default_factory=dict)
@@ -55,6 +56,7 @@ def load_config(workspace: Path) -> Config:
                 "token_budget", "max_steps", "hooks", "mcp_servers", "skill_packs", "extra_body"):
         if key in user:
             setattr(config, key, user[key])
+    config.use_project_venv = user.get("use_project_venv") is True
     permissions = user.get("permissions", {})
     config.allow = list(permissions.get("allow", []))
     config.deny = list(permissions.get("deny", []))

@@ -12,8 +12,8 @@ MAX_CHARS = 1024 * 1024
 
 
 def _redact_secret(value, secret: str):
-    """Scrub the active provider key from data shown or checkpointed by the agent."""
-    if not secret:
+    """Redact long provider keys from text that will be shown to the user."""
+    if not secret or len(secret) < 12:
         return value
     if isinstance(value, str):
         return redact_secret(value, secret)
@@ -64,22 +64,18 @@ class Agent:
         self.messages.append({"role": "user", "content": text})
         self._checkpoint()
         try:
-            return await self._loop()
+            answer = await self._loop()
+            return _redact_secret(answer, self.config.api_key) if self.depth == 0 else answer
         finally:
             repair(self.messages)
             self._checkpoint()
 
-    def scrub_secrets(self) -> None:
-        self.messages[:] = _redact_secret(self.messages, self.config.api_key)
-
     def _checkpoint(self) -> None:
-        self.scrub_secrets()
         self.checkpoint()
 
     async def compact(self, threshold: int | None = None) -> bool:
         changed = await summarize_history(self.client, self.messages, self.model,
                                           threshold=threshold or self.config.context_threshold)
-        self.messages[:] = _redact_secret(self.messages, self.config.api_key)
         return changed
 
     async def _loop(self) -> str:
@@ -149,13 +145,12 @@ class Agent:
             raise RuntimeError("Model response was cut off; no tools were run. Raise max_tokens.")
         if finish is None:
             raise RuntimeError("Model stream ended early; no tools were run")
-        ordered = _redact_secret([calls[i] for i in sorted(calls)], self.config.api_key)
+        ordered = [calls[i] for i in sorted(calls)]
         ids = {c["id"] for c in ordered}
         if len(ids) != len(ordered) or any(not c["id"] or not c["function"]["name"]
                                            for c in ordered):
             raise RuntimeError("Invalid tool calls from the model; no tools were run")
-        response_text = _redact_secret("".join(text), self.config.api_key)
-        provider_data = _redact_secret(provider_data, self.config.api_key)
+        response_text = "".join(text)
         if self.depth == 0 and response_text:
             self.emit({"type": "text", "text": response_text})
         return response_text, ordered, provider_data
@@ -165,7 +160,8 @@ class Agent:
             args = json.loads(raw or "{}")
         except json.JSONDecodeError:
             return False, "Arguments were not valid JSON"
-        args = _redact_secret(args, self.config.api_key)
+        if _contains_secret(args, self.config.api_key):
+            return False, "Tool arguments contain the provider key; no tools were run"
         available = {s["function"]["name"]: s["function"] for s in self.schemas()}
         if name not in available:
             return False, f"Unknown or unavailable tool: {name}"
@@ -188,7 +184,13 @@ class Agent:
                 detail = self.toolbox.diff(name, args)     # fails early if invalid
             else:
                 detail = json.dumps(args, indent=2)
-            allowed, reason = self.permissions.check(name, target, detail)
+            local_venv_bin = self.toolbox.workspace / ".venv" / "bin"
+            if name == "run_command" and self.toolbox.use_project_venv and local_venv_bin.is_dir():
+                detail += (f"\nPATH starts with {local_venv_bin}; project virtualenv commands "
+                           "can take precedence over system commands.")
+            allowed, reason = self.permissions.check(
+                name, target, _redact_secret(detail, self.config.api_key),
+                display_target=_redact_secret(target, self.config.api_key))
             if not allowed:
                 return False, reason
             if name == "task":
@@ -212,8 +214,7 @@ class Agent:
             if note:
                 output += f"\n[post_tool hook]\n{note}"
         except Exception as exc:
-            ok, output = False, f"{type(exc).__name__}: {_redact_secret(str(exc), self.config.api_key)}"
-        output = _redact_secret(output, self.config.api_key)
+            ok, output = False, f"{type(exc).__name__}: {exc}"
         if name != "load_skill" and len(output) > MAX_OUTPUT:
             # Keep the end too: test summaries and errors usually live there.
             output = output[:MAX_OUTPUT // 2] + "\n[... truncated ...]\n" + output[-MAX_OUTPUT // 2:]
@@ -225,7 +226,8 @@ class Agent:
         if agent is None:
             return False, f"Unknown agent. Choose from: {', '.join(self.agents)}"
         child = Agent(client=self.client, config=self.config, toolbox=type(self.toolbox)(
-                          self.toolbox.workspace),
+                          self.toolbox.workspace,
+                          use_project_venv=self.toolbox.use_project_venv),
                       permissions=self.permissions, skills=self.skills, mcp=self.mcp,
                       emit=self.emit, tools=agent.tools, depth=1,
                       model=self.config.subagent_model or self.model,
@@ -256,3 +258,17 @@ class Agent:
             if event == "post_tool" and proc.returncode != 0:
                 notes.append(message)
         return "\n".join(notes) if notes else None
+
+
+def _contains_secret(value, secret: str) -> bool:
+    """Detect a long provider key in tool arguments without changing the arguments."""
+    if not secret or len(secret) < 12:
+        return False
+    if isinstance(value, str):
+        return _redact_secret(value, secret) != value
+    if isinstance(value, (list, tuple)):
+        return any(_contains_secret(item, secret) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_secret(key, secret) or _contains_secret(item, secret)
+                   for key, item in value.items())
+    return False

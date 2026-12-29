@@ -67,8 +67,9 @@ def validate(parameters: dict, args) -> str:
 
 
 class Toolbox:
-    def __init__(self, workspace: Path):
+    def __init__(self, workspace: Path, *, use_project_venv: bool = False):
         self.workspace = workspace.resolve()
+        self.use_project_venv = use_project_venv is True
         # The harness gate has already approved anything that reaches the adapter.
         self.adapter = ClawCodeAdapter({}, approvals=ApprovalSession(lambda *_: "y"))
         self.adapter.set_workspace(self.workspace)
@@ -186,7 +187,7 @@ class Toolbox:
             timeout = min(max(args.get("timeout", 120), 1), 600)
             env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
             local = self.workspace / ".venv" / "bin"
-            if local.is_dir():
+            if self.use_project_venv and local.is_dir():
                 env["PATH"] = f"{local}{os.pathsep}{env.get('PATH', '')}"
             result = await self.adapter._bash_exec(args["command"], timeout,
                                                    on_output=on_output, env=env)

@@ -48,7 +48,8 @@ class Permissions:
                 return True
         return False
 
-    def check(self, tool: str, target: str, detail: str) -> tuple[bool, str]:
+    def check(self, tool: str, target: str, detail: str, *,
+              display_target: str | None = None) -> tuple[bool, str]:
         """Return (allowed, reason)."""
         if self.denied(tool, target):
             return False, "Blocked by a deny rule"
@@ -68,7 +69,8 @@ class Permissions:
             return True, ""
         if self.ask is None:
             return False, "Needs approval, and no one can be asked (non-interactive)"
-        answer = self.ask(f"{tool}: {target}", detail).strip().lower()
+        answer = self.ask(f"{tool}: {display_target if display_target is not None else target}",
+                          detail).strip().lower()
         if answer in {"a", "always"}:
             self.session.add(key)
             return True, ""
