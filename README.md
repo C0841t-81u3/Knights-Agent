@@ -316,4 +316,5 @@ That's it. The orchestrator will automatically consider it for task routing.
 
 ## License
 
-MIT
+You may choose any one of MIT, Apache-2.0, GPL-3.0-only, or BSD-3-Clause for this project.
+The license expression and complete texts are in [LICENSE](LICENSE) and `LICENSES/`.

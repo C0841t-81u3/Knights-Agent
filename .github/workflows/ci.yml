@@ -1,0 +1,147 @@
+name: CI and release packages
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run complete Python suite
+        if: runner.os != 'Windows'
+        run: python -m pytest -v
+      - name: Run Windows-compatible Python coverage
+        if: runner.os == 'Windows'
+        run: python -m pytest -v tests/test_provider_config.py tests/test_providers.py
+
+  python-distributions:
+    name: Build Python distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build wheel and source distribution
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Install wheel and smoke-test CLI
+        run: |
+          python -m pip install dist/*.whl
+          knights --help
+          knights config help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  desktop-packages:
+    name: Desktop · ${{ matrix.platform }}
+    needs: [python-tests, python-distributions]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: macos-latest
+            platform: macos-aarch64
+          - os: macos-15-intel
+            platform: macos-x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes pkg-config libwayland-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb-randr0-dev \
+            libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libxcb-cursor-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path ui/Cargo.toml --all --check
+      - name: Test desktop app
+        run: cargo test --manifest-path ui/Cargo.toml
+      - name: Build desktop app
+        run: cargo build --manifest-path ui/Cargo.toml --release
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: package-input
+      - name: Assemble Linux package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          stage="dist/knights-agent-${{ matrix.platform }}"
+          mkdir -p "$stage/wheels"
+          cp ui/target/release/knights-provider-ui "$stage/knights-provider-ui"
+          cp package-input/*.whl "$stage/wheels/"
+          cp packaging/run.sh "$stage/run.sh"
+          cp packaging/RELEASE-README.md "$stage/README.txt"
+          cp LICENSE "$stage/LICENSE"
+          cp -R LICENSES "$stage/LICENSES"
+          chmod +x "$stage/run.sh"
+          tar -czf "dist/knights-agent-${{ matrix.platform }}.tar.gz" -C dist "knights-agent-${{ matrix.platform }}"
+      - name: Assemble Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Stage = "dist/knights-agent-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path "$Stage\wheels" | Out-Null
+          Copy-Item ui/target/release/knights-provider-ui.exe "$Stage\knights-provider-ui.exe"
+          Copy-Item package-input/*.whl "$Stage\wheels\"
+          Copy-Item packaging/run.ps1 "$Stage\run.ps1"
+          Copy-Item packaging/RELEASE-README.md "$Stage\README.txt"
+          Copy-Item LICENSE "$Stage\LICENSE"
+          Copy-Item LICENSES "$Stage\LICENSES" -Recurse
+          Compress-Archive -Path "$Stage\*" -DestinationPath "dist/knights-agent-${{ matrix.platform }}.zip" -Force
+      - name: Assemble macOS package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          stage="dist/knights-agent-${{ matrix.platform }}"
+          app="$stage/Knights Provider Setup.app"
+          mkdir -p "$app/Contents/MacOS" "$stage/wheels"
+          cp ui/target/release/knights-provider-ui "$app/Contents/MacOS/knights-provider-ui"
+          cp packaging/Info.plist "$app/Contents/Info.plist"
+          cp package-input/*.whl "$stage/wheels/"
+          cp packaging/run.sh "$stage/run.command"
+          cp packaging/RELEASE-README.md "$stage/README.txt"
+          cp LICENSE "$stage/LICENSE"
+          cp -R LICENSES "$stage/LICENSES"
+          chmod +x "$stage/run.command"
+          ditto -c -k --sequesterRsrc --keepParent "$stage" "dist/knights-agent-${{ matrix.platform }}.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: knights-agent-${{ matrix.platform }}
+          path: dist/knights-agent-${{ matrix.platform }}.*
+          if-no-files-found: error
+          retention-days: 30
