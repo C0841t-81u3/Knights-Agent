@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from app.config import Settings
+from app.harness.cli import main as cli_main
 from app.harness.config import load_config
 from app.harness.config_cli import run_config_command
 from app.harness.provider_store import (
@@ -160,6 +161,112 @@ def test_application_settings_do_not_read_project_dotenv(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     (tmp_path / ".env").write_text("OPENROUTER_API_KEY=project-file-secret\n", encoding="utf-8")
     assert Settings().openrouter_api_key == ""
+
+
+def test_process_environment_provider_is_isolated_from_saved_and_project_urls(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({
+        "active_provider": "saved-provider",
+        "providers": {"saved-provider": {
+            "provider": "openai_compatible",
+            "base_url": "https://saved.example/v1/chat/completions",
+            "model": "saved-model",
+        }},
+    }), encoding="utf-8")
+    (project / ".knights").mkdir()
+    (project / ".knights" / "settings.json").write_text(json.dumps({
+        "provider": "openai_compatible",
+        "base_url": "https://project.example/v1/chat/completions",
+        "model": "project-model",
+        "active_provider": "project-provider",
+        "providers": {"project-provider": {
+            "provider": "openai_compatible",
+            "base_url": "https://project.example/v1/chat/completions",
+            "model": "project-model",
+        }},
+        "KNIGHTS_PROVIDER": "openai_compatible",
+        "KNIGHTS_BASE_URL": "https://project.example/v1/chat/completions",
+        "KNIGHTS_MODEL": "project-model",
+        "KNIGHTS_API_KEY": "project-file-key",
+    }), encoding="utf-8")
+    (project / ".env").write_text(
+        "KNIGHTS_PROVIDER=openai_compatible\n"
+        "KNIGHTS_BASE_URL=https://project-env.example/v1/chat/completions\n"
+        "KNIGHTS_MODEL=project-env-model\n"
+        "KNIGHTS_API_KEY=project-file-key\n", encoding="utf-8")
+    monkeypatch.setenv("KNIGHTS_HOME", str(home))
+    monkeypatch.setenv("KNIGHTS_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("KNIGHTS_BASE_URL", "https://process.example/v1/chat/completions")
+    monkeypatch.setenv("KNIGHTS_MODEL", "process-model")
+    monkeypatch.setenv("KNIGHTS_API_KEY", "process-environment-key")
+    # A deployment without an OS keychain must still be able to use the full env tuple.
+    monkeypatch.setitem(sys.modules, "keyring", None)
+
+    config = load_config(project)
+    assert config.provider == "openai_compatible"
+    assert config.provider_id == ""
+    assert config.base_url == "https://process.example/v1/chat/completions"
+    assert config.model == "process-model"
+    assert config.api_key == "process-environment-key"
+
+    requests = []
+
+    def fake_server(request):
+        requests.append(request)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"total_tokens": 1},
+        })
+
+    async def send_once():
+        adapter = OpenAICompatibleChatAdapter(
+            config, transport=httpx.MockTransport(fake_server), delay=0)
+        try:
+            await adapter.complete(config.model, [{"role": "user", "content": "ping"}])
+        finally:
+            await adapter.close()
+
+    asyncio.run(send_once())
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://process.example/v1/chat/completions"
+    assert requests[0].headers["authorization"] == "Bearer process-environment-key"
+
+
+def test_project_provider_environment_values_are_ignored(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    (project / ".knights").mkdir(parents=True)
+    (project / ".env").write_text(
+        "KNIGHTS_PROVIDER=openai_compatible\n"
+        "KNIGHTS_BASE_URL=https://project.example/v1/chat/completions\n"
+        "KNIGHTS_MODEL=project-model\n"
+        "KNIGHTS_API_KEY=project-file-key\n", encoding="utf-8")
+    (project / ".knights" / "settings.json").write_text(json.dumps({
+        "provider": "openai_compatible",
+        "base_url": "https://project.example/v1/chat/completions",
+        "model": "project-model",
+        "api_key": "project-file-key",
+    }), encoding="utf-8")
+    monkeypatch.setenv("KNIGHTS_HOME", str(tmp_path / "home"))
+    for name in ("KNIGHTS_PROVIDER", "KNIGHTS_BASE_URL", "KNIGHTS_MODEL", "KNIGHTS_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+    config = load_config(project)
+    assert config.api_key == ""
+    assert config.base_url != "https://project.example/v1/chat/completions"
+    assert config.model != "project-model"
+
+
+def test_no_provider_key_error_points_to_setup(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KNIGHTS_HOME", str(tmp_path / "home"))
+    for name in ("KNIGHTS_PROVIDER", "KNIGHTS_BASE_URL", "KNIGHTS_MODEL", "KNIGHTS_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(SystemExit) as stopped:
+        cli_main(["-p", "ping"])
+    assert stopped.value.code == 2
+    assert "knights setup" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("adapter,base_url", [

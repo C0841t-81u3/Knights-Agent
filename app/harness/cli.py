@@ -254,7 +254,7 @@ def main(argv=None):
             validate_key_separation(config.api_key, config.provider_id,
                                     config.base_url, config.model)
         if not config.api_key and "openrouter.ai" in config.base_url:
-            parser.error("No provider key is saved for this URL. Use `knights config add` and pipe the key to stdin.")
+            parser.error("No provider key is configured. Run `knights setup` to configure one.")
         if args.words[:1] == ["eval"] and len(args.words) == 2:
             from app.harness.evals import run_suite
             sys.exit(0 if asyncio.run(run_suite(Path(args.words[1]), config)) else 1)

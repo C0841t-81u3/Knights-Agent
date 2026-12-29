@@ -64,29 +64,41 @@ def load_config(workspace: Path) -> Config:
     if not project.is_symlink():
         config.deny += [r for r in _read_json(project).get("permissions", {}).get("deny", [])
                         if isinstance(r, str)]
-    config.provider_id = user.get("active_provider") if isinstance(user.get("active_provider"), str) else ""
-    if config.provider_id:
-        from app.harness.provider_store import ProviderStore
-        store = ProviderStore(home)
-        metadata = store.get_provider(config.provider_id)
-        config.provider = metadata.get("provider", config.provider)
-        config.base_url = metadata.get("base_url", config.base_url)
-        config.model = metadata.get("model", config.model)
-        config.api_key = store.get_key(config.provider_id, config.base_url) or ""
-    # Environment overrides never supply credentials. A URL override must still
-    # match the URL bound to the active keychain item or load_config will reject it.
+    # A complete process environment tuple is its own credential source. Treat
+    # it atomically and skip the keychain so deployments without one can run.
+    # In particular, never combine an environment key with a saved provider URL.
     env_provider = os.environ.get("KNIGHTS_PROVIDER")
     env_url = os.environ.get("KNIGHTS_BASE_URL")
     env_model = os.environ.get("KNIGHTS_MODEL")
-    if env_provider:
+    env_key = os.environ.get("KNIGHTS_API_KEY")
+    if all((env_provider, env_url, env_model, env_key)):
         config.provider = env_provider
-    if env_url:
+        config.provider_id = ""
         config.base_url = env_url
+        config.model = env_model
+        config.api_key = env_key
+    else:
+        config.provider_id = (user.get("active_provider")
+                              if isinstance(user.get("active_provider"), str) else "")
         if config.provider_id:
             from app.harness.provider_store import ProviderStore
-            config.api_key = ProviderStore(home).get_key(config.provider_id, config.base_url) or ""
-    if env_model:
-        config.model = env_model
+            store = ProviderStore(home)
+            metadata = store.get_provider(config.provider_id)
+            config.provider = metadata.get("provider", config.provider)
+            config.base_url = metadata.get("base_url", config.base_url)
+            config.model = metadata.get("model", config.model)
+            config.api_key = store.get_key(config.provider_id, config.base_url) or ""
+        # Partial environment values can customize a saved setup, but they never
+        # supply a credential; the keychain still enforces the URL binding.
+        if env_provider:
+            config.provider = env_provider
+        if env_url:
+            config.base_url = env_url
+            if config.provider_id:
+                from app.harness.provider_store import ProviderStore
+                config.api_key = ProviderStore(home).get_key(config.provider_id, config.base_url) or ""
+        if env_model:
+            config.model = env_model
     if config.api_key:
         from app.harness.provider_store import validate_key_separation
         validate_key_separation(config.api_key, config.provider_id, config.base_url, config.model)
