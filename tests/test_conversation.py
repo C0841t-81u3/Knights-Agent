@@ -1,12 +1,15 @@
 import copy
 import json
 
+import httpx
 import pytest
 
 from app.conversation import (
     SUMMARY_PREFIX, SessionStore, context_size, message_groups,
     project_system_prompt, summarize_history,
 )
+from app.harness.config import Config
+from app.harness.providers import AnthropicMessagesAdapter
 from app.terminal import SYSTEM, agent_turn, chat
 from tests.test_terminal import FakeModel, adapter_at, call, chunk
 
@@ -138,6 +141,39 @@ async def test_compaction_runs_before_next_model_request(tmp_path):
     assert model.summaries
     assert any(str(m.get("content", "")).startswith(SUMMARY_PREFIX)
                for m in model.requests[0]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_anthropic_compaction_omits_removed_sampling_parameters():
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert request.headers["anthropic-version"] == "2026-10-21"
+        if any(key in body for key in ("temperature", "top_p", "top_k")):
+            return httpx.Response(400, json={"type": "error", "error": {
+                "type": "invalid_request_error",
+                "message": "temperature, top_p, and top_k are not accepted in API version 2026-10-21",
+            }})
+        return httpx.Response(200, json={"content": [{"type": "text", "text": "short summary"}],
+                                         "stop_reason": "end_turn",
+                                         "usage": {"input_tokens": 10, "output_tokens": 2}})
+
+    client = AnthropicMessagesAdapter(Config(
+        provider="anthropic_messages", base_url="https://api.anthropic.com/v1/messages",
+        api_key="test-secret"), transport=httpx.MockTransport(handler), delay=0)
+    messages = [{"role": "system", "content": "system"},
+                {"role": "user", "content": "old " + "x" * 4000},
+                {"role": "assistant", "content": "finished"},
+                {"role": "user", "content": "latest request"},
+                {"role": "assistant", "content": "working"}]
+    try:
+        assert await summarize_history(client, messages, "claude-test", threshold=300, keep_messages=1)
+    finally:
+        await client.close()
+    assert len(requests) == 1
+    assert not ({"temperature", "top_p", "top_k"} & set(requests[0]))
 
 
 @pytest.mark.asyncio

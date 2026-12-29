@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from app.harness import cli as harness_cli
+from app.harness import config_cli
 from app.harness import providers as providers_module
 from app.harness.cli import Session
 from app.harness.config import Config
@@ -12,6 +13,7 @@ from app.harness.providers import (
     AnthropicMessagesAdapter,
     OpenAICompatibleChatAdapter,
     OpenAIResponsesAdapter,
+    ProviderError,
     create_provider,
 )
 from app.harness.provider_setup import configure_provider
@@ -243,6 +245,78 @@ def test_provider_echoed_key_is_redacted_when_shown_but_preserved_in_history(tmp
     assert all(expected in path.read_text(encoding="utf-8") for path in saved_files)
 
 
+def test_openai_connection_checks_use_sixteen_tokens_and_accept_incomplete(tmp_path):
+    posts = []
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "gpt-test"}]})
+        body = json.loads(request.content)
+        posts.append(body)
+        if body.get("max_output_tokens", 0) < 16:
+            return httpx.Response(400, json={"error": {
+                "type": "invalid_request_error", "param": "max_output_tokens",
+                "message": "max_output_tokens must be at least 16"}})
+        return httpx.Response(200, json={"id": "resp-check", "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}, "output": [],
+            "usage": {"input_tokens": 4, "output_tokens": 16}})
+
+    def factory(config):
+        return OpenAIResponsesAdapter(config, transport=httpx.MockTransport(handler), delay=0)
+
+    config = Config(provider="openai_responses", base_url="https://api.openai.com/v1/responses",
+                    model="gpt-test", api_key="test-secret")
+    asyncio.run(config_cli._test_provider(config, factory))
+
+    class Store:
+        def add(self, *args, **kwargs):
+            return None
+
+    answers = iter(["1", "", "", "1", "y"])
+    output = []
+    assert configure_provider(
+        home=tmp_path, input_fn=lambda _: next(answers), secret_fn=lambda _: "test-secret",
+        output=output.append, provider_factory=factory, store_factory=lambda _: Store())
+    assert len(posts) == 2
+    assert all(body["max_output_tokens"] >= 16 for body in posts)
+    assert output.count("Connection check passed.") == 1
+
+
+@pytest.mark.parametrize("adapter,provider,base_url,error_body", [
+    (OpenAIResponsesAdapter, "openai_responses", "https://api.openai.com/v1/responses",
+     {"error": {"type": "invalid_request_error", "message": "placeholder"}}),
+    (AnthropicMessagesAdapter, "anthropic_messages", "https://api.anthropic.com/v1/messages",
+     {"type": "error", "error": {"type": "invalid_request_error", "message": "placeholder"}}),
+    (OpenAICompatibleChatAdapter, "openai_compatible",
+     "https://gateway.example/v1/chat/completions",
+     {"error": {"type": "invalid_request_error", "message": "placeholder"}}),
+])
+def test_http_errors_show_short_redacted_provider_message(adapter, provider, base_url, error_body):
+    secret = "provider-error-secret"
+    message = f"Unsupported temperature for key {secret}\n\u001b[31mfield" + "x" * 400
+    error_body["error"]["message"] = message
+
+    def handler(request):
+        return httpx.Response(400, json=error_body)
+
+    client = adapter(Config(provider=provider, base_url=base_url, api_key=secret),
+                     transport=httpx.MockTransport(handler), delay=0)
+
+    async def fail():
+        try:
+            await client.complete("test-model", [{"role": "user", "content": "hi"}])
+        finally:
+            await client.close()
+
+    with pytest.raises(ProviderError) as exc:
+        asyncio.run(fail())
+    detail = str(exc.value)
+    assert "Unsupported temperature" in detail
+    assert "[redacted]" in detail and secret not in detail
+    assert len(detail) < 400
+    assert all(character.isprintable() for character in detail)
+
+
 def test_knights_models_redacts_key_echoed_by_model_catalog(monkeypatch, capsys):
     api_key = "catalog-test-provider-key"
 
@@ -273,6 +347,8 @@ def test_knights_models_redacts_key_echoed_by_model_catalog(monkeypatch, capsys)
 ])
 def test_each_adapter_supports_non_streaming_completion(adapter, provider, base_url, body, text):
     def handler(request):
+        if provider == "openai_responses":
+            assert json.loads(request.content)["max_output_tokens"] >= 16
         return httpx.Response(200, json=body)
 
     async def run():
@@ -280,7 +356,7 @@ def test_each_adapter_supports_non_streaming_completion(adapter, provider, base_
                          transport=httpx.MockTransport(handler), delay=0)
         try:
             response = await client.complete("model", [{"role": "user", "content": "hi"}],
-                                             max_tokens=12)
+                                             max_tokens=16 if provider == "openai_responses" else 12)
             assert response["choices"][0]["message"]["content"] == text
         finally:
             await client.close()

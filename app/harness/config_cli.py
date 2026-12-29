@@ -97,7 +97,7 @@ async def _test_provider(config: Config, provider_factory) -> None:
     client = provider_factory(config)
     try:
         await client.complete(config.model, [{"role": "user", "content": "Reply with OK."}],
-                              max_tokens=8)
+                              max_tokens=16)
     finally:
         await client.close()
 

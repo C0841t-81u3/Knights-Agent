@@ -217,6 +217,29 @@ def test_project_venv_opt_in_is_shown_in_command_approval(tmp_path):
     assert s.asked and ".venv/bin" in s.asked[0][1]
 
 
+def test_model_text_streams_while_split_provider_key_stays_redacted(tmp_path):
+    secret = "provider-secret-long-key"
+    emitted = []
+
+    class StreamingFake:
+        tokens_used = 0
+
+        async def stream_chunks(self, model, messages, tools):
+            yield chunk({"content": "x" * 100})
+            assert any(event.get("type") == "text" for event in emitted)
+            yield chunk({"content": secret[:9]})
+            yield chunk({"content": secret[9:] + " tail"}, "stop")
+
+    s = session(tmp_path, StreamingFake(), api_key=secret, emit=emitted.append)
+    answer = asyncio.run(s.send("reply"))
+
+    displayed = "".join(event["text"] for event in emitted if event.get("type") == "text")
+    assert displayed == "x" * 100 + "[redacted] tail"
+    assert secret not in displayed and secret not in answer
+    assistant = next(m for m in s.agent.messages if m["role"] == "assistant")
+    assert assistant["content"] == "x" * 100 + secret + " tail"
+
+
 def test_permission_rules():
     p = Permissions(allow=["run_command(pytest*)"], deny=["run_command(rm *)", "read_file(secret/*)"])
     assert p.check("run_command", "pytest -q", "")[0]

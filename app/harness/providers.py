@@ -8,7 +8,7 @@ from typing import AsyncIterator, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from app.harness.provider_store import normalize_base_url, validate_key_separation
+from app.harness.provider_store import normalize_base_url, redact_secret, validate_key_separation
 
 RETRY_STATUS = {408, 429, 500, 502, 503, 529}
 RESPONSES_ENDPOINT = "/v1/responses"
@@ -136,8 +136,8 @@ class ProviderAdapter(abc.ABC):
     def _check_model(self, model: str) -> None:
         validate_key_separation(self.config.api_key, model)
 
-    @staticmethod
-    def _http_error(status: int) -> ProviderError:
+    def _http_error(self, response: httpx.Response) -> ProviderError:
+        status = response.status_code
         if status in {401, 403}:
             detail = "Authentication failed; check the provider API key and access."
         elif status == 404:
@@ -148,6 +148,32 @@ class ProviderAdapter(abc.ABC):
             detail = "Provider rejected the request; check model and tool support."
         else:
             detail = "Provider request failed."
+        try:
+            body = response.json()
+        except (ValueError, json.JSONDecodeError):
+            body = None
+        message = None
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict):
+                message = error.get("message")
+            elif isinstance(error, str):
+                message = error
+            if not isinstance(message, str):
+                message = body.get("message")
+        elif isinstance(body, str):
+            message = body
+        if not isinstance(message, str) or not message:
+            if body is None and response.text:
+                message = response.text
+            else:
+                message = ""
+        message = " ".join("".join(char if char.isprintable() else " " for char in message).split())
+        message = redact_secret(message, self.config.api_key)
+        if len(message) > 240:
+            message = message[:237] + "..."
+        if message:
+            detail += f": {message}"
         return ProviderError(f"{detail} (HTTP {status})")
 
     async def _post_json(self, payload: dict, *, headers: dict | None = None) -> dict:
@@ -168,7 +194,7 @@ class ProviderAdapter(abc.ABC):
             if 300 <= response.status_code < 400:
                 raise ProviderError("Provider redirected the request. Set the final HTTPS URL directly.")
             if response.status_code >= 400:
-                raise self._http_error(response.status_code)
+                raise self._http_error(response)
             try:
                 return response.json()
             except (ValueError, json.JSONDecodeError) as exc:
@@ -187,7 +213,7 @@ class ProviderAdapter(abc.ABC):
         if 300 <= response.status_code < 400:
             raise ProviderError("Provider redirected the request. Set the final HTTPS URL directly.")
         if response.status_code >= 400:
-            raise self._http_error(response.status_code)
+            raise self._http_error(response)
         try:
             return response.json()
         except (ValueError, json.JSONDecodeError) as exc:
@@ -222,7 +248,8 @@ class ProviderAdapter(abc.ABC):
                     if 300 <= response.status_code < 400:
                         raise ProviderError("Provider redirected the request. Set the final HTTPS URL directly.")
                     if response.status_code >= 400:
-                        raise self._http_error(response.status_code)
+                        await response.aread()
+                        raise self._http_error(response)
                     async for line in response.aiter_lines():
                         if not line.startswith("data:"):
                             continue

@@ -124,7 +124,7 @@ def configure_provider(*, home: Path | None = None,
             if check in {"y", "yes"}:
                 try:
                     await client.complete(model, [{"role": "user", "content": "Reply with OK."}],
-                                          max_tokens=8)
+                                          max_tokens=16)
                 except ProviderError as exc:
                     output(f"Connection check failed: {_safe_label(exc, api_key)}")
                     if input_fn("Save these settings anyway? [y/N]: ").strip().lower() not in {"y", "yes"}:

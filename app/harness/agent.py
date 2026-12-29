@@ -4,7 +4,7 @@ import json
 import os
 
 from app.conversation import message_groups, summarize_history
-from app.harness.provider_store import redact_secret
+from app.harness.provider_store import redact_secret, secret_variants
 from app.harness.tools import MAX_OUTPUT, SCHEMAS, S, schema, validate
 
 MAX_CALLS = 24
@@ -25,6 +25,31 @@ def _redact_secret(value, secret: str):
         return {_redact_secret(key, secret): _redact_secret(item, secret)
                 for key, item in value.items()}
     return value
+
+
+class _StreamingRedactor:
+    """Redact a provider key across text chunks while emitting safe prefixes."""
+
+    def __init__(self, secret: str):
+        self.patterns = secret_variants(secret) if secret and len(secret) >= 12 else ()
+        self.pending = ""
+
+    def push(self, text: str, *, final: bool = False) -> str:
+        safe = self.pending + text
+        for pattern in self.patterns:
+            safe = safe.replace(pattern, "[redacted]")
+        if final or not self.patterns:
+            self.pending = ""
+            return safe
+        overlap = 0
+        for pattern in self.patterns:
+            for size in range(min(len(pattern) - 1, len(safe)), overlap, -1):
+                if safe.endswith(pattern[:size]):
+                    overlap = size
+                    break
+        boundary = len(safe) - overlap
+        result, self.pending = safe[:boundary], safe[boundary:]
+        return result
 
 
 def repair(messages: list) -> None:
@@ -110,37 +135,48 @@ class Agent:
 
     async def _model_step(self) -> tuple[str, list, dict | None]:
         text, calls, finish, size, provider_data = [], {}, None, 0, None
-        async for chunk in self.client.stream_chunks(self.model, self.messages, self.schemas()):
-            if not chunk.get("choices"):
-                continue
-            choice = chunk["choices"][0]
-            finish = choice.get("finish_reason") or finish
-            delta = choice.get("delta") or {}
-            if "provider_data" in delta:
-                provider_data = delta["provider_data"]
-            if content := delta.get("content"):
-                size += len(content)
-                text.append(content)
-            for part in delta.get("tool_calls") or []:
-                call = calls.setdefault(part.get("index", 0), {
-                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                call["id"] = call["id"] or part.get("id") or ""
-                fn = part.get("function") or {}
-                call["function"]["name"] += fn.get("name") or ""
-                call["function"]["arguments"] += fn.get("arguments") or ""
-                for key, value in part.items():
-                    if key not in {"index", "id", "type", "function"}:
-                        old = call.get(key)
-                        if isinstance(old, dict) and isinstance(value, dict):
-                            call[key] = {**old, **value}
-                        elif key not in call:
-                            call[key] = value
-                for key, value in fn.items():
-                    if key not in {"name", "arguments"} and key not in call["function"]:
-                        call["function"][key] = value
-                size += len(fn.get("arguments") or "")
-            if size > MAX_CHARS or len(calls) > MAX_CALLS:
-                raise RuntimeError("Model response exceeds the size limit")
+        display_redactor = _StreamingRedactor(self.config.api_key)
+        try:
+            async for chunk in self.client.stream_chunks(self.model, self.messages, self.schemas()):
+                if not chunk.get("choices"):
+                    continue
+                choice = chunk["choices"][0]
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta") or {}
+                if "provider_data" in delta:
+                    provider_data = delta["provider_data"]
+                if content := delta.get("content"):
+                    size += len(content)
+                    if size > MAX_CHARS:
+                        raise RuntimeError("Model response exceeds the size limit")
+                    text.append(content)
+                    if self.depth == 0 and (visible := display_redactor.push(content)):
+                        self.emit({"type": "text", "text": visible})
+                for part in delta.get("tool_calls") or []:
+                    call = calls.setdefault(part.get("index", 0), {
+                        "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    call["id"] = call["id"] or part.get("id") or ""
+                    fn = part.get("function") or {}
+                    call["function"]["name"] += fn.get("name") or ""
+                    call["function"]["arguments"] += fn.get("arguments") or ""
+                    for key, value in part.items():
+                        if key not in {"index", "id", "type", "function"}:
+                            old = call.get(key)
+                            if isinstance(old, dict) and isinstance(value, dict):
+                                call[key] = {**old, **value}
+                            elif key not in call:
+                                call[key] = value
+                    for key, value in fn.items():
+                        if key not in {"name", "arguments"} and key not in call["function"]:
+                            call["function"][key] = value
+                    size += len(fn.get("arguments") or "")
+                    if size > MAX_CHARS:
+                        raise RuntimeError("Model response exceeds the size limit")
+                if len(calls) > MAX_CALLS:
+                    raise RuntimeError("Model response exceeds the size limit")
+        finally:
+            if self.depth == 0 and (visible := display_redactor.push("", final=True)):
+                self.emit({"type": "text", "text": visible})
         if finish == "length":
             raise RuntimeError("Model response was cut off; no tools were run. Raise max_tokens.")
         if finish is None:
@@ -151,8 +187,6 @@ class Agent:
                                            for c in ordered):
             raise RuntimeError("Invalid tool calls from the model; no tools were run")
         response_text = "".join(text)
-        if self.depth == 0 and response_text:
-            self.emit({"type": "text", "text": response_text})
         return response_text, ordered, provider_data
 
     async def _call(self, name: str, raw: str) -> tuple[bool, str]:
