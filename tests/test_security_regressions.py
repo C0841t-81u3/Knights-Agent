@@ -47,6 +47,26 @@ def test_large_read_is_rejected_without_truncating_edit(tmp_path):
     assert not adapter._read_file("large").success
 
 
+def test_read_workspace_text_handles_symlinked_root_without_following_escape(tmp_path):
+    from app.safe_files import read_workspace_text
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "inside.md").write_text("inside")
+    outside = tmp_path / "outside.md"
+    outside.write_text("private")
+    (workspace / "escape.md").symlink_to(outside)
+    workspace_link = tmp_path / "workspace-link"
+    try:
+        workspace_link.symlink_to(workspace, target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"directory symlinks are unavailable: {exc}")
+
+    assert read_workspace_text(workspace_link, workspace_link / "inside.md") == "inside"
+    with pytest.raises(PermissionError):
+        read_workspace_text(workspace_link, workspace_link / "escape.md")
+
+
 @pytest.mark.asyncio
 async def test_edit_detects_changes_during_approval(tmp_path):
     path = tmp_path / "file"

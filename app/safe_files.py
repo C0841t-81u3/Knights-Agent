@@ -19,6 +19,8 @@ def workspace_text(workspace: Path, path: Path):
 def read_workspace_text(workspace: Path, path: Path) -> str:
     adapter = ClawCodeAdapter({})
     adapter.workspace = workspace.resolve()
+    if path.absolute().is_relative_to(workspace.absolute()):
+        path = adapter.workspace / path.absolute().relative_to(workspace.absolute())
     target = adapter._tool_path(str(path.absolute()))
     with adapter._open_file(str(target), canonical=True) as file:
         data = file.read(MAX_FILE_BYTES + 1)
